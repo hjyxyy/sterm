@@ -11,12 +11,16 @@ import {
   KeyRound,
   Pencil,
   Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
+  Save,
   Search,
   Shield,
   Table2,
   TerminalSquare,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react'
 import {
   DB_ENGINE_LABELS,
@@ -25,6 +29,7 @@ import {
   type DbQueryResult
 } from '@shared/types'
 import { useAppStore, type OpenTab } from '../store/useAppStore'
+import { buildDeleteRowSql, buildInsertRowSql, buildUpdateRowSql } from '../utils/sqlCrud'
 import { CreateDatabaseModal, CreateTableModal, DesignTableModal } from './DbDesignerModals'
 
 interface DatabasePaneProps {
@@ -100,11 +105,27 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
   const [createTableOpen, setCreateTableOpen] = useState(false)
   const [designModalOpen, setDesignModalOpen] = useState(false)
 
+  // 数据行内编辑状态：pendingEdits[rowIndex][colName] = newValue
+  const [pendingEdits, setPendingEdits] = useState<Record<number, Record<string, unknown>>>({})
+  const [editingCell, setEditingCell] = useState<{
+    rowIdx: number
+    col: string
+    value: string
+  } | null>(null)
+  const [savingEdits, setSavingEdits] = useState(false)
+  const [insertModalOpen, setInsertModalOpen] = useState(false)
+  const [insertDraft, setInsertDraft] = useState<Record<string, { value: string; isNull: boolean }>>(
+    {}
+  )
+
   const [contextMenu, setContextMenu] = useState<{
     x: number
     y: number
     tableName: string
   } | null>(null)
+
+  const pendingRowCount = Object.keys(pendingEdits).length
+  const canEditData = viewMode === 'data' && Boolean(selectedTable) && conn?.engine !== 'redis'
 
   const databases = tab.schema?.databases || []
 
@@ -175,6 +196,8 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     setSelectedTable(tableName)
     setPage(targetPage)
     setViewMode('data')
+    setPendingEdits({})
+    setEditingCell(null)
     const sql = buildSelectSql(
       conn.engine,
       currentDbObj.name,
@@ -183,7 +206,130 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
       (targetPage - 1) * targetPageSize
     )
     updateTab(tab.id, (prev) => (prev.kind === 'database' ? { ...prev, sql } : prev))
-    await runSqlText(sql)
+    await Promise.all([
+      runSqlText(sql),
+      conn.engine !== 'redis'
+        ? window.sterm.db
+            .tableColumns(conn.id, currentDbObj.name, tableName)
+            .then((cols) => setTableColumns(cols))
+            .catch(() => {})
+        : Promise.resolve()
+    ])
+  }
+
+  const commitCellEdit = (rowIdx: number, col: string, nextVal: unknown) => {
+    const origVal = result?.rows[rowIdx]?.[col]
+    setPendingEdits((prev) => {
+      const next = { ...prev }
+      const rowChanges = { ...(next[rowIdx] || {}) }
+      if (nextVal === origVal || (origVal !== null && origVal !== undefined && String(origVal) === String(nextVal))) {
+        delete rowChanges[col]
+      } else {
+        rowChanges[col] = nextVal
+      }
+      if (Object.keys(rowChanges).length === 0) {
+        delete next[rowIdx]
+      } else {
+        next[rowIdx] = rowChanges
+      }
+      return next
+    })
+    setEditingCell(null)
+  }
+
+  const handleSaveEdits = async () => {
+    if (!conn || !currentDbObj || !selectedTable || !result) return
+    const entries = Object.entries(pendingEdits)
+    if (entries.length === 0) return
+    setSavingEdits(true)
+    setError(null)
+    try {
+      for (const [idxStr, changes] of entries) {
+        const origRow = result.rows[Number(idxStr)]
+        if (!origRow) continue
+        const sql = buildUpdateRowSql(
+          conn.engine,
+          currentDbObj.name,
+          selectedTable,
+          origRow,
+          changes,
+          tableColumns
+        )
+        await window.sterm.db.execute(conn.id, sql)
+      }
+      setPendingEdits({})
+      setEditingCell(null)
+      await openTableData(selectedTable, page)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSavingEdits(false)
+    }
+  }
+
+  const handleDeleteRow = async (rowIdx: number) => {
+    if (!conn || !currentDbObj || !selectedTable || !result) return
+    const origRow = result.rows[rowIdx]
+    if (!origRow) return
+    if (!confirm(`确定删除第 ${(page - 1) * pageSize + rowIdx + 1} 行数据吗？此操作不可撤销。`)) {
+      return
+    }
+    setError(null)
+    try {
+      const sql = buildDeleteRowSql(
+        conn.engine,
+        currentDbObj.name,
+        selectedTable,
+        origRow,
+        tableColumns
+      )
+      await window.sterm.db.execute(conn.id, sql)
+      await openTableData(selectedTable, page)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const openInsertModal = () => {
+    const cols =
+      tableColumns.length > 0
+        ? tableColumns.map((c) => c.name)
+        : result?.columns || []
+    const draft: Record<string, { value: string; isNull: boolean }> = {}
+    for (const c of cols) {
+      draft[c] = { value: '', isNull: false }
+    }
+    setInsertDraft(draft)
+    setInsertModalOpen(true)
+  }
+
+  const handleInsertRow = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!conn || !currentDbObj || !selectedTable) return
+    const payload: Record<string, unknown> = {}
+    for (const [col, item] of Object.entries(insertDraft)) {
+      if (item.isNull) {
+        payload[col] = null
+      } else if (item.value !== '') {
+        payload[col] = item.value
+      }
+    }
+    if (Object.keys(payload).length === 0) {
+      setError('请至少填写一个字段值')
+      return
+    }
+    setSavingEdits(true)
+    setError(null)
+    try {
+      const sql = buildInsertRowSql(conn.engine, currentDbObj.name, selectedTable, payload)
+      await window.sterm.db.execute(conn.id, sql)
+      setInsertModalOpen(false)
+      await openTableData(selectedTable, page)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSavingEdits(false)
+    }
   }
 
   const loadTableMetadata = async (tableName: string) => {
@@ -344,7 +490,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
       <div className="flex-1 overflow-auto">
         {result && result.columns.length > 0 ? (
           <table className="w-full text-left border-collapse font-mono text-xs">
-            <thead className="sticky top-0 bg-surface-900 border-b border-surface-700">
+            <thead className="sticky top-0 bg-surface-900 border-b border-surface-700 z-10">
               <tr>
                 <th className="px-2.5 py-1.5 text-slate-500 font-normal w-10">#</th>
                 {result.columns.map((col) => (
@@ -355,41 +501,114 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                     {col}
                   </th>
                 ))}
+                {canEditData && (
+                  <th className="px-2 py-1.5 text-slate-500 font-normal border-l border-surface-800 w-10 text-center">
+                    操作
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
-              {result.rows.map((row, idx) => (
-                <tr
-                  key={idx}
-                  className="border-b border-surface-800/70 hover:bg-surface-800/40"
-                >
-                  <td className="px-2.5 py-1 text-slate-500">
-                    {(page - 1) * pageSize + idx + 1}
-                  </td>
-                  {result.columns.map((col) => {
-                    const val = row[col]
-                    const display =
-                      val === null || val === undefined
-                        ? 'NULL'
-                        : typeof val === 'object'
-                          ? JSON.stringify(val)
-                          : String(val)
-                    return (
-                      <td
-                        key={col}
-                        className={`px-2.5 py-1 border-l border-surface-800/60 max-w-xs truncate ${
-                          val === null || val === undefined
-                            ? 'text-slate-500 italic'
-                            : 'text-slate-200'
-                        }`}
-                        title={display}
-                      >
-                        {display}
+              {result.rows.map((row, idx) => {
+                const rowEdits = pendingEdits[idx] || {}
+                return (
+                  <tr
+                    key={idx}
+                    className="border-b border-surface-800/70 hover:bg-surface-800/40"
+                  >
+                    <td className="px-2.5 py-1 text-slate-500">
+                      {(page - 1) * pageSize + idx + 1}
+                    </td>
+                    {result.columns.map((col) => {
+                      const isEdited = Object.prototype.hasOwnProperty.call(rowEdits, col)
+                      const val = isEdited ? rowEdits[col] : row[col]
+                      const isEditing =
+                        canEditData && editingCell?.rowIdx === idx && editingCell?.col === col
+                      const display =
+                        val === null || val === undefined
+                          ? 'NULL'
+                          : typeof val === 'object'
+                            ? JSON.stringify(val)
+                            : String(val)
+
+                      return (
+                        <td
+                          key={col}
+                          onDoubleClick={() => {
+                            if (!canEditData) return
+                            setEditingCell({
+                              rowIdx: idx,
+                              col,
+                              value:
+                                val === null || val === undefined
+                                  ? ''
+                                  : typeof val === 'object'
+                                    ? JSON.stringify(val)
+                                    : String(val)
+                            })
+                          }}
+                          className={`px-2.5 py-1 border-l border-surface-800/60 max-w-xs truncate ${
+                            isEdited
+                              ? 'bg-amber-500/15 ring-1 ring-inset ring-amber-400/50 text-amber-200'
+                              : val === null || val === undefined
+                                ? 'text-slate-500 italic'
+                                : 'text-slate-200'
+                          } ${canEditData ? 'cursor-text' : ''}`}
+                          title={canEditData ? `${display}（双击编辑）` : display}
+                        >
+                          {isEditing ? (
+                            <div className="flex items-center gap-1 -mx-1">
+                              <input
+                                autoFocus
+                                value={editingCell.value}
+                                onChange={(e) =>
+                                  setEditingCell((prev) =>
+                                    prev ? { ...prev, value: e.target.value } : null
+                                  )
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    commitCellEdit(idx, col, editingCell.value)
+                                  } else if (e.key === 'Escape') {
+                                    setEditingCell(null)
+                                  }
+                                }}
+                                onBlur={() => commitCellEdit(idx, col, editingCell.value)}
+                                className="w-full min-w-[80px] bg-surface-950 border border-accent-500 rounded px-1.5 py-0.5 text-xs text-white focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault()
+                                  commitCellEdit(idx, col, null)
+                                }}
+                                className="px-1 py-0.5 rounded bg-surface-800 hover:bg-surface-700 text-[10px] text-slate-300 shrink-0"
+                                title="设为 NULL"
+                              >
+                                NULL
+                              </button>
+                            </div>
+                          ) : (
+                            display
+                          )}
+                        </td>
+                      )
+                    })}
+                    {canEditData && (
+                      <td className="px-2 py-1 border-l border-surface-800/60 text-center">
+                        <button
+                          onClick={() => void handleDeleteRow(idx)}
+                          className="p-1 rounded hover:bg-red-500/20 text-slate-500 hover:text-red-400"
+                          title="删除该行"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
                       </td>
-                    )
-                  })}
-                </tr>
-              ))}
+                    )}
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         ) : (
@@ -596,14 +815,50 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           {viewMode === 'data' && (
             <>
               <div className="h-9 px-3 bg-surface-900/40 border-b border-surface-800 flex items-center justify-between text-xs shrink-0">
-                <div className="flex items-center gap-2">
-                  <Table2 className="w-3.5 h-3.5 text-blue-400" />
-                  <span className="font-mono text-slate-200">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Table2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                  <span className="font-mono text-slate-200 truncate">
                     {currentDbObj?.name}.{selectedTable || '(未选表)'}
                   </span>
+                  {canEditData && (
+                    <span className="text-[10px] text-slate-500 hidden lg:inline">
+                      · 双击单元格直接编辑
+                    </span>
+                  )}
                 </div>
                 {selectedTable && (
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {pendingRowCount > 0 && (
+                      <>
+                        <button
+                          disabled={savingEdits}
+                          onClick={() => void handleSaveEdits()}
+                          className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <Save className="w-3 h-3" />
+                          <span>{savingEdits ? '保存中...' : `保存修改 (${pendingRowCount} 行)`}</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setPendingEdits({})
+                            setEditingCell(null)
+                          }}
+                          className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-300 flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          放弃
+                        </button>
+                      </>
+                    )}
+                    {canEditData && (
+                      <button
+                        onClick={openInsertModal}
+                        className="px-2 py-1 rounded bg-accent-600/90 hover:bg-accent-500 text-white text-[11px] flex items-center gap-1"
+                      >
+                        <Plus className="w-3 h-3" />
+                        新增行
+                      </button>
+                    )}
                     <button
                       onClick={() => void handleOpenStructure(selectedTable, true)}
                       className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
@@ -874,6 +1129,87 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           onClose={() => setDesignModalOpen(false)}
           onChanged={() => void loadTableMetadata(selectedTable)}
         />
+      )}
+
+      {insertModalOpen && currentDbObj && selectedTable && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleInsertRow(e)}
+            className="w-full max-w-lg bg-surface-900 border border-surface-700 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] text-xs"
+          >
+            <div className="px-4 py-3 border-b border-surface-800 flex items-center justify-between">
+              <span className="text-sm font-semibold text-slate-100">
+                新增记录：{currentDbObj.name}.{selectedTable}
+              </span>
+              <button
+                type="button"
+                onClick={() => setInsertModalOpen(false)}
+                className="p-1 rounded hover:bg-surface-800 text-slate-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto space-y-2.5">
+              <div className="text-[11px] text-slate-400">
+                留空字段将不写入 INSERT 语句（使用数据库默认值或自增）。
+              </div>
+              {Object.entries(insertDraft).map(([col, item]) => {
+                const meta = tableColumns.find((c) => c.name === col)
+                return (
+                  <div key={col} className="grid grid-cols-12 items-center gap-2">
+                    <div className="col-span-4 truncate font-mono text-slate-200" title={col}>
+                      {col}
+                      {meta?.isPrimaryKey && (
+                        <span className="ml-1 text-[10px] text-amber-400">PK</span>
+                      )}
+                    </div>
+                    <input
+                      disabled={item.isNull}
+                      value={item.value}
+                      onChange={(e) =>
+                        setInsertDraft((prev) => ({
+                          ...prev,
+                          [col]: { ...prev[col], value: e.target.value }
+                        }))
+                      }
+                      placeholder={meta ? meta.type : '值'}
+                      className="col-span-6 bg-surface-950 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100 disabled:opacity-40 focus:outline-none focus:border-accent-500"
+                    />
+                    <label className="col-span-2 flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={item.isNull}
+                        onChange={(e) =>
+                          setInsertDraft((prev) => ({
+                            ...prev,
+                            [col]: { ...prev[col], isNull: e.target.checked }
+                          }))
+                        }
+                      />
+                      NULL
+                    </label>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="px-4 py-3 border-t border-surface-800 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setInsertModalOpen(false)}
+                className="px-3 py-1.5 rounded bg-surface-800 text-slate-300"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdits}
+                className="px-4 py-1.5 rounded bg-accent-600 hover:bg-accent-500 text-white font-medium disabled:opacity-50"
+              >
+                {savingEdits ? '写入中...' : '确认插入'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   )

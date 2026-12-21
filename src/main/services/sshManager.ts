@@ -1,0 +1,319 @@
+import { createServer, type Server } from 'net'
+import { Client, type ClientChannel, type ConnectConfig } from 'ssh2'
+import { v4 as uuidv4 } from 'uuid'
+import { resolveHostSshConfig } from '@shared/inheritance'
+import type { ResolvedSshConfig, WorkspaceData } from '@shared/types'
+
+export interface SshSessionCallbacks {
+  onData: (data: string) => void
+  onClose: (reason?: string) => void
+  onError: (message: string) => void
+}
+
+interface ActiveSession {
+  id: string
+  clients: Client[]
+  stream: ClientChannel
+}
+
+export interface LocalTunnelHandle {
+  localHost: string
+  localPort: number
+  close: () => Promise<void>
+}
+
+function buildConnectConfig(resolved: ResolvedSshConfig): ConnectConfig {
+  const cfg: ConnectConfig = {
+    host: resolved.host,
+    port: resolved.port,
+    username: resolved.username,
+    readyTimeout: resolved.readyTimeout || 15000,
+    keepaliveInterval: (resolved.keepAliveInterval || 30) * 1000
+  }
+
+  if (resolved.authType === 'privateKey' && resolved.privateKey) {
+    cfg.privateKey = resolved.privateKey
+    if (resolved.passphrase) {
+      cfg.passphrase = resolved.passphrase
+    }
+  } else if (resolved.authType === 'agent') {
+    cfg.agent = process.env.SSH_AUTH_SOCK
+  } else {
+    cfg.password = resolved.password || ''
+  }
+
+  return cfg
+}
+
+function connectSingleClient(config: ConnectConfig): Promise<Client> {
+  return new Promise((resolve, reject) => {
+    const client = new Client()
+    let settled = false
+
+    client.on('ready', () => {
+      if (!settled) {
+        settled = true
+        resolve(client)
+      }
+    })
+
+    client.on('error', (err) => {
+      if (!settled) {
+        settled = true
+        reject(err)
+      }
+    })
+
+    client.on('close', () => {
+      if (!settled) {
+        settled = true
+        reject(new Error('SSH 连接在握手完成前已关闭'))
+      }
+    })
+
+    client.connect(config)
+  })
+}
+
+export class SshManager {
+  private sessions = new Map<string, ActiveSession>()
+
+  /**
+   * 递归解析并建立带跳板机（JumpHost / ProxyJump）的 SSH Client 链路
+   */
+  async connectWithJumpChain(
+    hostId: string,
+    workspace: WorkspaceData,
+    visited = new Set<string>()
+  ): Promise<{ client: Client; clients: Client[]; resolved: ResolvedSshConfig }> {
+    if (visited.has(hostId)) {
+      throw new Error('检测到跳板机循环引用，请检查组或主机的 JumpHost 配置')
+    }
+    visited.add(hostId)
+
+    const host = workspace.hosts.find((h) => h.id === hostId)
+    if (!host) {
+      throw new Error(`未找到目标主机: ${hostId}`)
+    }
+
+    const resolved = resolveHostSshConfig(host, workspace.groups, workspace.credentials)
+    return this.connectResolvedConfig(resolved, workspace, visited)
+  }
+
+  async connectResolvedConfig(
+    resolved: ResolvedSshConfig,
+    workspace: WorkspaceData,
+    visited = new Set<string>()
+  ): Promise<{ client: Client; clients: Client[]; resolved: ResolvedSshConfig }> {
+    if (!resolved.host) {
+      throw new Error('SSH 主机地址不能为空')
+    }
+
+    const connectCfg = buildConnectConfig(resolved)
+    const chainClients: Client[] = []
+
+    if (resolved.jumpHostId) {
+      const jump = await this.connectWithJumpChain(resolved.jumpHostId, workspace, visited)
+      chainClients.push(...jump.clients)
+
+      const forwardStream = await new Promise<ClientChannel>((resolve, reject) => {
+        jump.client.forwardOut(
+          '127.0.0.1',
+          0,
+          resolved.host,
+          resolved.port,
+          (err, stream) => {
+            if (err) return reject(err)
+            resolve(stream)
+          }
+        )
+      })
+
+      connectCfg.sock = forwardStream
+    }
+
+    try {
+      const client = await connectSingleClient(connectCfg)
+      chainClients.push(client)
+      return { client, clients: chainClients, resolved }
+    } catch (err) {
+      for (const c of chainClients) {
+        try {
+          c.end()
+        } catch {
+          // ignore
+        }
+      }
+      throw err
+    }
+  }
+
+  async openShell(
+    hostId: string,
+    workspace: WorkspaceData,
+    size: { cols: number; rows: number },
+    callbacks: SshSessionCallbacks
+  ): Promise<{ sessionId: string; resolved: ResolvedSshConfig }> {
+    const { client, clients, resolved } = await this.connectWithJumpChain(hostId, workspace)
+    const sessionId = uuidv4()
+
+    const stream = await new Promise<ClientChannel>((resolve, reject) => {
+      client.shell(
+        {
+          term: 'xterm-256color',
+          cols: size.cols || 100,
+          rows: size.rows || 30
+        },
+        (err, sh) => {
+          if (err) return reject(err)
+          resolve(sh)
+        }
+      )
+    })
+
+    this.sessions.set(sessionId, { id: sessionId, clients, stream })
+
+    stream.on('data', (chunk: Buffer) => {
+      callbacks.onData(chunk.toString('utf8'))
+    })
+
+    stream.stderr?.on('data', (chunk: Buffer) => {
+      callbacks.onData(chunk.toString('utf8'))
+    })
+
+    stream.on('close', () => {
+      this.closeSession(sessionId)
+      callbacks.onClose('SSH 会话已关闭')
+    })
+
+    client.on('error', (err) => {
+      callbacks.onError(err.message)
+    })
+
+    if (resolved.startupCommand) {
+      stream.write(`${resolved.startupCommand}\n`)
+    }
+
+    return { sessionId, resolved }
+  }
+
+  write(sessionId: string, data: string): void {
+    const session = this.sessions.get(sessionId)
+    if (session) {
+      session.stream.write(data)
+    }
+  }
+
+  resize(sessionId: string, cols: number, rows: number): void {
+    const session = this.sessions.get(sessionId)
+    if (session) {
+      session.stream.setWindow(rows, cols, 0, 0)
+    }
+  }
+
+  closeSession(sessionId: string): void {
+    const session = this.sessions.get(sessionId)
+    if (!session) return
+    this.sessions.delete(sessionId)
+    try {
+      session.stream.end()
+    } catch {
+      // ignore
+    }
+    for (const c of session.clients) {
+      try {
+        c.end()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async testConnection(hostId: string, workspace: WorkspaceData): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+    const start = Date.now()
+    try {
+      const { clients } = await this.connectWithJumpChain(hostId, workspace)
+      for (const c of clients) {
+        c.end()
+      }
+      return {
+        ok: true,
+        latencyMs: Date.now() - start,
+        message: 'SSH 连通性测试通过'
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        message: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
+  /**
+   * 为数据库连接建立本地 TCP 端口转发隧道（复用所属组的 SSH / JumpHost 配置）
+   */
+  async createLocalTunnel(
+    targetHost: string,
+    targetPort: number,
+    sshSource: { hostId?: string; resolved?: ResolvedSshConfig },
+    workspace: WorkspaceData
+  ): Promise<LocalTunnelHandle> {
+    const conn = sshSource.hostId
+      ? await this.connectWithJumpChain(sshSource.hostId, workspace)
+      : await this.connectResolvedConfig(sshSource.resolved!, workspace)
+
+    const server: Server = createServer((socket) => {
+      conn.client.forwardOut(
+        '127.0.0.1',
+        socket.remotePort || 0,
+        targetHost,
+        targetPort,
+        (err, stream) => {
+          if (err) {
+            socket.destroy(err)
+            return
+          }
+          socket.pipe(stream).pipe(socket)
+          socket.on('error', () => stream.end())
+          stream.on('error', () => socket.end())
+        }
+      )
+    })
+
+    const localPort = await new Promise<number>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address()
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('无法分配本地隧道端口'))
+          return
+        }
+        resolve(addr.port)
+      })
+    })
+
+    return {
+      localHost: '127.0.0.1',
+      localPort,
+      close: async () => {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve())
+        })
+        for (const c of conn.clients) {
+          try {
+            c.end()
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  disposeAll(): void {
+    for (const id of Array.from(this.sessions.keys())) {
+      this.closeSession(id)
+    }
+  }
+}

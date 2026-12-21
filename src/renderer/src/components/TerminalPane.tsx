@@ -1,0 +1,242 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { Terminal as XTerm } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import { WebLinksAddon } from '@xterm/addon-web-links'
+import { RefreshCw, Shield, Trash2 } from 'lucide-react'
+import { resolveHostSshConfig } from '@shared/inheritance'
+import { useAppStore, type OpenTab } from '../store/useAppStore'
+
+interface TerminalPaneProps {
+  tab: Extract<OpenTab, { kind: 'terminal' }>
+  active: boolean
+}
+
+export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
+  const { workspace, updateTab } = useAppStore()
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const termRef = useRef<XTerm | null>(null)
+  const fitRef = useRef<FitAddon | null>(null)
+  const sessionIdRef = useRef<string | undefined>(tab.sessionId)
+  const [reconnectTick, setReconnectTick] = useState(0)
+
+  const host = workspace.hosts.find((h) => h.id === tab.hostId)
+  const resolved = useMemo(() => {
+    if (!host) return null
+    return resolveHostSshConfig(host, workspace.groups, workspace.credentials)
+  }, [host, workspace.groups, workspace.credentials])
+
+  const jumpHostName = useMemo(() => {
+    if (!resolved?.jumpHostId) return null
+    return workspace.hosts.find((h) => h.id === resolved.jumpHostId)?.name || resolved.jumpHostId
+  }, [resolved?.jumpHostId, workspace.hosts])
+
+  useEffect(() => {
+    sessionIdRef.current = tab.sessionId
+  }, [tab.sessionId])
+
+  useEffect(() => {
+    if (!containerRef.current || !host) return
+
+    const term = new XTerm({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: "'JetBrains Mono', Menlo, Monaco, Consolas, monospace",
+      theme: {
+        background: '#0b0e14',
+        foreground: '#e2e8f0',
+        cursor: '#60a5fa',
+        selectionBackground: '#3b82f644',
+        black: '#1e293b',
+        red: '#f87171',
+        green: '#34d399',
+        yellow: '#fbbf24',
+        blue: '#60a5fa',
+        magenta: '#c084fc',
+        cyan: '#22d3ee',
+        white: '#f1f5f9'
+      }
+    })
+
+    const fit = new FitAddon()
+    term.loadAddon(fit)
+    term.loadAddon(new WebLinksAddon())
+    term.open(containerRef.current)
+    fit.fit()
+
+    termRef.current = term
+    fitRef.current = fit
+
+    const chainText = resolved?.inheritanceChain.map((g) => g.name).join(' / ') || '无分组'
+    term.writeln(`\x1b[36m[sterm]\x1b[0m 正在连接 ${host.name} (${resolved?.username}@${host.host}:${resolved?.port})...`)
+    term.writeln(`\x1b[90m[继承链] ${chainText}${jumpHostName ? ` · 跳板机: ${jumpHostName}` : ''}\x1b[0m\r\n`)
+
+    let disposed = false
+    let currentSessionId = ''
+
+    const unsubData = window.sterm.ssh.onData((payload) => {
+      if (payload.sessionId !== currentSessionId) return
+      term.write(payload.data)
+      updateTab(tab.id, (prev) => {
+        if (prev.kind !== 'terminal') return prev
+        const nextOut = (prev.recentOutput + payload.data).slice(-4000)
+        return { ...prev, recentOutput: nextOut }
+      })
+    })
+
+    const unsubClose = window.sterm.ssh.onClose((payload) => {
+      if (payload.sessionId !== currentSessionId) return
+      term.writeln(`\r\n\x1b[33m[sterm] ${payload.reason || '连接已关闭'}\x1b[0m`)
+      updateTab(tab.id, (prev) =>
+        prev.kind === 'terminal' ? { ...prev, status: 'closed' } : prev
+      )
+    })
+
+    const unsubError = window.sterm.ssh.onError((payload) => {
+      if (payload.sessionId !== currentSessionId) return
+      term.writeln(`\r\n\x1b[31m[错误] ${payload.message}\x1b[0m`)
+      updateTab(tab.id, (prev) =>
+        prev.kind === 'terminal'
+          ? { ...prev, status: 'error', errorMessage: payload.message }
+          : prev
+      )
+    })
+
+    const dataDisp = term.onData((data) => {
+      if (currentSessionId) {
+        window.sterm.ssh.write(currentSessionId, data)
+      }
+    })
+
+    const ro = new ResizeObserver(() => {
+      try {
+        fit.fit()
+        if (currentSessionId) {
+          window.sterm.ssh.resize(currentSessionId, term.cols, term.rows)
+        }
+      } catch {
+        // ignore resize when hidden
+      }
+    })
+    ro.observe(containerRef.current)
+
+    void window.sterm.ssh
+      .open(host.id, { cols: term.cols, rows: term.rows })
+      .then((res) => {
+        if (disposed) {
+          void window.sterm.ssh.close(res.sessionId)
+          return
+        }
+        currentSessionId = res.sessionId
+        sessionIdRef.current = res.sessionId
+        updateTab(tab.id, (prev) =>
+          prev.kind === 'terminal'
+            ? { ...prev, sessionId: res.sessionId, status: 'connected', errorMessage: undefined }
+            : prev
+        )
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        term.writeln(`\r\n\x1b[31m[连接失败] ${msg}\x1b[0m`)
+        term.writeln(`\x1b[90m提示：请检查主机地址、端口或所属组的 SSH 凭据配置。\x1b[0m`)
+        updateTab(tab.id, (prev) =>
+          prev.kind === 'terminal'
+            ? { ...prev, status: 'error', errorMessage: msg }
+            : prev
+        )
+      })
+
+    return () => {
+      disposed = true
+      ro.disconnect()
+      dataDisp.dispose()
+      unsubData()
+      unsubClose()
+      unsubError()
+      if (currentSessionId) {
+        void window.sterm.ssh.close(currentSessionId)
+      }
+      term.dispose()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [host?.id, reconnectTick])
+
+  useEffect(() => {
+    if (active && fitRef.current && termRef.current) {
+      setTimeout(() => {
+        try {
+          fitRef.current?.fit()
+          termRef.current?.focus()
+          if (sessionIdRef.current && termRef.current) {
+            window.sterm.ssh.resize(
+              sessionIdRef.current,
+              termRef.current.cols,
+              termRef.current.rows
+            )
+          }
+        } catch {
+          // ignore
+        }
+      }, 40)
+    }
+  }, [active])
+
+  if (!host || !resolved) {
+    return (
+      <div className="h-full flex items-center justify-center text-slate-400 text-sm">
+        该主机已不存在。
+      </div>
+    )
+  }
+
+  return (
+    <div className="h-full flex flex-col bg-surface-950">
+      <div className="h-9 px-3 bg-surface-900/90 border-b border-surface-800 flex items-center justify-between text-xs shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              tab.status === 'connected'
+                ? 'bg-emerald-400'
+                : tab.status === 'connecting'
+                  ? 'bg-amber-400 animate-pulse'
+                  : 'bg-red-400'
+            }`}
+          />
+          <span className="font-mono text-slate-200 truncate">
+            {resolved.username}@{host.host}:{resolved.port}
+          </span>
+          {resolved.inheritanceChain.length > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 text-[11px] truncate">
+              <Shield className="w-3 h-3 shrink-0" />
+              {resolved.inheritanceChain.map((g) => g.name).join(' / ')}
+            </span>
+          )}
+          {jumpHostName && (
+            <span className="px-2 py-0.5 rounded bg-purple-500/15 text-purple-300 text-[11px] shrink-0">
+              Jump: {jumpHostName}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            onClick={() => termRef.current?.clear()}
+            className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-slate-300 flex items-center gap-1"
+            title="清屏"
+          >
+            <Trash2 className="w-3 h-3" />
+            <span>清屏</span>
+          </button>
+          <button
+            onClick={() => setReconnectTick((n) => n + 1)}
+            className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-slate-200 flex items-center gap-1"
+            title="重新连接"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>重连</span>
+          </button>
+        </div>
+      </div>
+
+      <div ref={containerRef} className="flex-1 p-2 overflow-hidden" />
+    </div>
+  )
+}

@@ -1,0 +1,698 @@
+import { existsSync, readFileSync, writeFileSync } from 'fs'
+import mysql from 'mysql2/promise'
+import { Client as PgClient } from 'pg'
+import Redis from 'ioredis'
+import mssql from 'mssql'
+import oracledb from 'oracledb'
+import initSqlJs from 'sql.js'
+import { resolveHostSshConfig } from '@shared/inheritance'
+import type {
+  DbConnectionItem,
+  DbQueryResult,
+  DbSchemaTree,
+  WorkspaceData
+} from '@shared/types'
+import { DB_DEFAULT_PORTS } from '@shared/types'
+import type { LocalTunnelHandle, SshManager } from './sshManager'
+
+interface DbRuntimeHandle {
+  connectionId: string
+  engine: DbConnectionItem['engine']
+  tunnel?: LocalTunnelHandle
+  execute: (sql: string) => Promise<DbQueryResult>
+  getSchema: () => Promise<DbSchemaTree>
+  close: () => Promise<void>
+}
+
+let sqlJsPromise: ReturnType<typeof initSqlJs> | null = null
+
+function getSqlJs() {
+  if (!sqlJsPromise) {
+    sqlJsPromise = initSqlJs()
+  }
+  return sqlJsPromise
+}
+
+/**
+ * 简易解析 Redis 命令行输入（支持双引号/单引号参数）
+ */
+function parseCommandTokens(input: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (quote) {
+      if (ch === quote) {
+        quote = null
+      } else {
+        current += ch
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current)
+        current = ''
+      }
+    } else {
+      current += ch
+    }
+  }
+  if (current) tokens.push(current)
+  return tokens
+}
+
+export class DbManager {
+  private handles = new Map<string, DbRuntimeHandle>()
+
+  constructor(private sshManager: SshManager) {}
+
+  private async resolveEndpoint(
+    conn: DbConnectionItem,
+    workspace: WorkspaceData
+  ): Promise<{ host: string; port: number; tunnel?: LocalTunnelHandle }> {
+    const targetPort = conn.port || DB_DEFAULT_PORTS[conn.engine]
+    if (!conn.useGroupSshTunnel || conn.engine === 'sqlite') {
+      return { host: conn.host, port: targetPort }
+    }
+
+    // 优先级 1：显式指定隧道主机
+    if (conn.tunnelHostId) {
+      const tunnel = await this.sshManager.createLocalTunnel(
+        conn.host,
+        targetPort,
+        { hostId: conn.tunnelHostId },
+        workspace
+      )
+      return { host: tunnel.localHost, port: tunnel.localPort, tunnel }
+    }
+
+    // 优先级 2：复用所属组的 SSH 配置继承链（jumpHostId 或 组 SSH 模板 + tunnelHostAddress）
+    const groupResolved = resolveHostSshConfig(
+      {
+        host: conn.tunnelHostAddress || '',
+        groupId: conn.groupId,
+        sshOverrides: {}
+      },
+      workspace.groups,
+      workspace.credentials
+    )
+
+    if (groupResolved.jumpHostId) {
+      const tunnel = await this.sshManager.createLocalTunnel(
+        conn.host,
+        targetPort,
+        { hostId: groupResolved.jumpHostId },
+        workspace
+      )
+      return { host: tunnel.localHost, port: tunnel.localPort, tunnel }
+    }
+
+    if (groupResolved.host) {
+      const tunnel = await this.sshManager.createLocalTunnel(
+        conn.host,
+        targetPort,
+        { resolved: groupResolved },
+        workspace
+      )
+      return { host: tunnel.localHost, port: tunnel.localPort, tunnel }
+    }
+
+    // 优先级 3：查找同组内第一台 SSH 主机作为隧道入口
+    const sameGroupHost = workspace.hosts.find((h) => h.groupId && h.groupId === conn.groupId)
+    if (sameGroupHost) {
+      const tunnel = await this.sshManager.createLocalTunnel(
+        conn.host,
+        targetPort,
+        { hostId: sameGroupHost.id },
+        workspace
+      )
+      return { host: tunnel.localHost, port: tunnel.localPort, tunnel }
+    }
+
+    throw new Error(
+      '已勾选「复用组 SSH 隧道」，但当前组未配置跳板机（JumpHost）且未指定隧道主机地址。请在组设置中指定 JumpHost，或在本连接中填写隧道入口。'
+    )
+  }
+
+  async connect(connectionId: string, workspace: WorkspaceData): Promise<{ ok: boolean; message: string }> {
+    await this.disconnect(connectionId)
+
+    const conn = workspace.databases.find((d) => d.id === connectionId)
+    if (!conn) {
+      throw new Error(`未找到数据库连接: ${connectionId}`)
+    }
+
+    const endpoint = await this.resolveEndpoint(conn, workspace)
+
+    try {
+      let handle: DbRuntimeHandle
+      switch (conn.engine) {
+        case 'mysql':
+          handle = await this.createMysqlHandle(conn, endpoint.host, endpoint.port, endpoint.tunnel)
+          break
+        case 'postgres':
+          handle = await this.createPostgresHandle(conn, endpoint.host, endpoint.port, endpoint.tunnel)
+          break
+        case 'redis':
+          handle = await this.createRedisHandle(conn, endpoint.host, endpoint.port, endpoint.tunnel)
+          break
+        case 'sqlite':
+          handle = await this.createSqliteHandle(conn)
+          break
+        case 'oracle':
+          handle = await this.createOracleHandle(conn, endpoint.host, endpoint.port, endpoint.tunnel)
+          break
+        case 'mssql':
+          handle = await this.createMssqlHandle(conn, endpoint.host, endpoint.port, endpoint.tunnel)
+          break
+        case 'dm':
+          handle = await this.createDmHandle(conn, endpoint.host, endpoint.port, endpoint.tunnel)
+          break
+        default:
+          throw new Error(`暂不支持的数据库引擎: ${conn.engine}`)
+      }
+
+      this.handles.set(connectionId, handle)
+      return {
+        ok: true,
+        message: endpoint.tunnel
+          ? `已通过组 SSH 隧道 (127.0.0.1:${endpoint.port}) 连接到 ${conn.name}`
+          : `已连接到 ${conn.name}`
+      }
+    } catch (err) {
+      if (endpoint.tunnel) {
+        await endpoint.tunnel.close()
+      }
+      throw err
+    }
+  }
+
+  async disconnect(connectionId: string): Promise<void> {
+    const existing = this.handles.get(connectionId)
+    if (!existing) return
+    this.handles.delete(connectionId)
+    try {
+      await existing.close()
+    } finally {
+      if (existing.tunnel) {
+        await existing.tunnel.close()
+      }
+    }
+  }
+
+  async execute(connectionId: string, sql: string, workspace: WorkspaceData): Promise<DbQueryResult> {
+    if (!this.handles.has(connectionId)) {
+      await this.connect(connectionId, workspace)
+    }
+    const handle = this.handles.get(connectionId)!
+    return handle.execute(sql)
+  }
+
+  async getSchema(connectionId: string, workspace: WorkspaceData): Promise<DbSchemaTree> {
+    if (!this.handles.has(connectionId)) {
+      await this.connect(connectionId, workspace)
+    }
+    const handle = this.handles.get(connectionId)!
+    return handle.getSchema()
+  }
+
+  async testConnection(
+    connectionId: string,
+    workspace: WorkspaceData
+  ): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+    const start = Date.now()
+    try {
+      const res = await this.connect(connectionId, workspace)
+      await this.disconnect(connectionId)
+      return { ok: true, latencyMs: Date.now() - start, message: res.message }
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        message: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
+  private async createMysqlHandle(
+    conn: DbConnectionItem,
+    host: string,
+    port: number,
+    tunnel?: LocalTunnelHandle
+  ): Promise<DbRuntimeHandle> {
+    const client = await mysql.createConnection({
+      host,
+      port,
+      user: conn.username || 'root',
+      password: conn.password || '',
+      database: conn.database || undefined,
+      ssl: conn.ssl ? { rejectUnauthorized: false } : undefined,
+      multipleStatements: true
+    })
+
+    return {
+      connectionId: conn.id,
+      engine: 'mysql',
+      tunnel,
+      execute: async (sql: string) => {
+        const start = Date.now()
+        const [rows, fields] = await client.query(sql)
+        const elapsed = Date.now() - start
+        if (Array.isArray(rows)) {
+          const recordRows = rows as Record<string, unknown>[]
+          const columns =
+            Array.isArray(fields) && fields.length > 0
+              ? fields.map((f) => f.name)
+              : recordRows[0]
+                ? Object.keys(recordRows[0])
+                : []
+          return {
+            columns,
+            rows: recordRows,
+            executionTimeMs: elapsed,
+            message: `返回 ${recordRows.length} 行`
+          }
+        }
+        const okPacket = rows as mysql.ResultSetHeader
+        return {
+          columns: ['affectedRows', 'insertId', 'info'],
+          rows: [
+            {
+              affectedRows: okPacket.affectedRows,
+              insertId: okPacket.insertId,
+              info: okPacket.info || 'OK'
+            }
+          ],
+          affectedRows: okPacket.affectedRows,
+          executionTimeMs: elapsed,
+          message: `影响 ${okPacket.affectedRows} 行`
+        }
+      },
+      getSchema: async () => {
+        const dbFilter = conn.database
+          ? `WHERE TABLE_SCHEMA = ${mysql.escape(conn.database)}`
+          : `WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')`
+        const [rows] = await client.query(
+          `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES ${dbFilter} ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 500`
+        )
+        const map = new Map<string, Array<{ name: string; type: 'table' | 'view' }>>()
+        for (const r of rows as Array<{ TABLE_SCHEMA: string; TABLE_NAME: string; TABLE_TYPE: string }>) {
+          const list = map.get(r.TABLE_SCHEMA) || []
+          list.push({
+            name: r.TABLE_NAME,
+            type: r.TABLE_TYPE?.includes('VIEW') ? 'view' : 'table'
+          })
+          map.set(r.TABLE_SCHEMA, list)
+        }
+        return {
+          databases: Array.from(map.entries()).map(([name, tables]) => ({ name, tables }))
+        }
+      },
+      close: async () => {
+        await client.end()
+      }
+    }
+  }
+
+  private async createPostgresHandle(
+    conn: DbConnectionItem,
+    host: string,
+    port: number,
+    tunnel?: LocalTunnelHandle
+  ): Promise<DbRuntimeHandle> {
+    const client = new PgClient({
+      host,
+      port,
+      user: conn.username || 'postgres',
+      password: conn.password || '',
+      database: conn.database || 'postgres',
+      ssl: conn.ssl ? { rejectUnauthorized: false } : false
+    })
+    await client.connect()
+
+    return {
+      connectionId: conn.id,
+      engine: 'postgres',
+      tunnel,
+      execute: async (sql: string) => {
+        const start = Date.now()
+        const result = await client.query(sql)
+        const elapsed = Date.now() - start
+        const columns = result.fields.map((f) => f.name)
+        return {
+          columns,
+          rows: result.rows as Record<string, unknown>[],
+          affectedRows: result.rowCount ?? undefined,
+          executionTimeMs: elapsed,
+          message: `返回 ${result.rows.length} 行`
+        }
+      },
+      getSchema: async () => {
+        const res = await client.query(
+          `SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name LIMIT 500`
+        )
+        const map = new Map<string, Array<{ name: string; type: 'table' | 'view' }>>()
+        for (const r of res.rows as Array<{ table_schema: string; table_name: string; table_type: string }>) {
+          const list = map.get(r.table_schema) || []
+          list.push({
+            name: r.table_name,
+            type: r.table_type?.includes('VIEW') ? 'view' : 'table'
+          })
+          map.set(r.table_schema, list)
+        }
+        return {
+          databases: Array.from(map.entries()).map(([name, tables]) => ({ name, tables }))
+        }
+      },
+      close: async () => {
+        await client.end()
+      }
+    }
+  }
+
+  private async createRedisHandle(
+    conn: DbConnectionItem,
+    host: string,
+    port: number,
+    tunnel?: LocalTunnelHandle
+  ): Promise<DbRuntimeHandle> {
+    const client = new Redis({
+      host,
+      port,
+      username: conn.username || undefined,
+      password: conn.password || undefined,
+      db: conn.redisDb ?? 0,
+      lazyConnect: true,
+      maxRetriesPerRequest: 1
+    })
+    await client.connect()
+
+    return {
+      connectionId: conn.id,
+      engine: 'redis',
+      tunnel,
+      execute: async (commandText: string) => {
+        const start = Date.now()
+        const tokens = parseCommandTokens(commandText.trim())
+        if (tokens.length === 0) {
+          return { columns: [], rows: [], executionTimeMs: 0, message: '空命令' }
+        }
+        const [cmd, ...args] = tokens
+        const result = await client.call(cmd, ...args)
+        const elapsed = Date.now() - start
+
+        if (Array.isArray(result)) {
+          return {
+            columns: ['index', 'value'],
+            rows: result.map((v, i) => ({
+              index: i,
+              value: typeof v === 'object' ? JSON.stringify(v) : String(v ?? '(nil)')
+            })),
+            executionTimeMs: elapsed,
+            message: `返回 ${result.length} 项`
+          }
+        }
+        return {
+          columns: ['result'],
+          rows: [{ result: result === null ? '(nil)' : String(result) }],
+          executionTimeMs: elapsed,
+          message: '执行成功'
+        }
+      },
+      getSchema: async () => {
+        const keys = await client.keys('*')
+        return {
+          databases: [
+            {
+              name: `db${conn.redisDb ?? 0}`,
+              tables: keys.slice(0, 200).map((k) => ({ name: k, type: 'keyspace' as const }))
+            }
+          ]
+        }
+      },
+      close: async () => {
+        await client.quit()
+      }
+    }
+  }
+
+  private async createSqliteHandle(conn: DbConnectionItem): Promise<DbRuntimeHandle> {
+    if (!conn.filePath) {
+      throw new Error('请填写 SQLite 数据库文件路径')
+    }
+    const SQL = await getSqlJs()
+    const fileBuffer = existsSync(conn.filePath) ? readFileSync(conn.filePath) : undefined
+    const db = new SQL.Database(fileBuffer)
+
+    const persistIfNeeded = (sql: string) => {
+      if (/^\s*(insert|update|delete|create|drop|alter|replace)/i.test(sql) && conn.filePath) {
+        const data = db.export()
+        writeFileSync(conn.filePath, Buffer.from(data))
+      }
+    }
+
+    return {
+      connectionId: conn.id,
+      engine: 'sqlite',
+      execute: async (sql: string) => {
+        const start = Date.now()
+        const results = db.exec(sql)
+        persistIfNeeded(sql)
+        const elapsed = Date.now() - start
+        if (results.length === 0) {
+          return {
+            columns: ['status'],
+            rows: [{ status: 'OK' }],
+            executionTimeMs: elapsed,
+            message: '执行完成（无返回结果集）'
+          }
+        }
+        const first = results[0]
+        const rows = first.values.map((vals: unknown[]) => {
+          const obj: Record<string, unknown> = {}
+          first.columns.forEach((col: string, i: number) => {
+            obj[col] = vals[i]
+          })
+          return obj
+        })
+        return {
+          columns: first.columns,
+          rows,
+          executionTimeMs: elapsed,
+          message: `返回 ${rows.length} 行`
+        }
+      },
+      getSchema: async () => {
+        const results = db.exec(
+          `SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name`
+        )
+        const tables: Array<{ name: string; type: 'table' | 'view' }> = []
+        if (results[0]) {
+          for (const row of results[0].values) {
+            tables.push({
+              name: String(row[0]),
+              type: String(row[1]) === 'view' ? 'view' : 'table'
+            })
+          }
+        }
+        return {
+          databases: [{ name: conn.database || 'main', tables }]
+        }
+      },
+      close: async () => {
+        db.close()
+      }
+    }
+  }
+
+  private async createOracleHandle(
+    conn: DbConnectionItem,
+    host: string,
+    port: number,
+    tunnel?: LocalTunnelHandle
+  ): Promise<DbRuntimeHandle> {
+    const connectString = `${host}:${port}/${conn.serviceName || conn.database || 'ORCL'}`
+    const client = await oracledb.getConnection({
+      user: conn.username || 'system',
+      password: conn.password || '',
+      connectString
+    })
+
+    return {
+      connectionId: conn.id,
+      engine: 'oracle',
+      tunnel,
+      execute: async (sql: string) => {
+        const start = Date.now()
+        const cleaned = sql.trim().replace(/;$/, '')
+        const res = await client.execute(cleaned, [], {
+          outFormat: oracledb.OUT_FORMAT_OBJECT,
+          autoCommit: true
+        })
+        const elapsed = Date.now() - start
+        const rows = (res.rows || []) as Record<string, unknown>[]
+        const columns = (res.metaData || []).map((m: { name: string }) => m.name)
+        return {
+          columns,
+          rows,
+          affectedRows: res.rowsAffected,
+          executionTimeMs: elapsed,
+          message: rows.length > 0 ? `返回 ${rows.length} 行` : `影响 ${res.rowsAffected ?? 0} 行`
+        }
+      },
+      getSchema: async () => {
+        const res = await client.execute(
+          `SELECT table_name FROM user_tables ORDER BY table_name`,
+          [],
+          { outFormat: oracledb.OUT_FORMAT_OBJECT }
+        )
+        const rows = (res.rows || []) as Array<{ TABLE_NAME: string }>
+        return {
+          databases: [
+            {
+              name: conn.serviceName || conn.database || 'USER_SCHEMA',
+              tables: rows.map((r) => ({ name: r.TABLE_NAME, type: 'table' as const }))
+            }
+          ]
+        }
+      },
+      close: async () => {
+        await client.close()
+      }
+    }
+  }
+
+  private async createMssqlHandle(
+    conn: DbConnectionItem,
+    host: string,
+    port: number,
+    tunnel?: LocalTunnelHandle
+  ): Promise<DbRuntimeHandle> {
+    const pool = await new mssql.ConnectionPool({
+      server: host,
+      port,
+      user: conn.username || 'sa',
+      password: conn.password || '',
+      database: conn.database || 'master',
+      options: {
+        encrypt: Boolean(conn.ssl),
+        trustServerCertificate: true
+      }
+    }).connect()
+
+    return {
+      connectionId: conn.id,
+      engine: 'mssql',
+      tunnel,
+      execute: async (sql: string) => {
+        const start = Date.now()
+        const res = await pool.request().query(sql)
+        const elapsed = Date.now() - start
+        const rows = (res.recordset || []) as Record<string, unknown>[]
+        const columns = rows[0] ? Object.keys(rows[0]) : []
+        return {
+          columns,
+          rows,
+          affectedRows: res.rowsAffected?.[0],
+          executionTimeMs: elapsed,
+          message: `返回 ${rows.length} 行`
+        }
+      },
+      getSchema: async () => {
+        const res = await pool
+          .request()
+          .query(
+            `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES ORDER BY TABLE_SCHEMA, TABLE_NAME`
+          )
+        const map = new Map<string, Array<{ name: string; type: 'table' | 'view' }>>()
+        for (const r of res.recordset as Array<{
+          TABLE_SCHEMA: string
+          TABLE_NAME: string
+          TABLE_TYPE: string
+        }>) {
+          const list = map.get(r.TABLE_SCHEMA) || []
+          list.push({
+            name: r.TABLE_NAME,
+            type: r.TABLE_TYPE?.includes('VIEW') ? 'view' : 'table'
+          })
+          map.set(r.TABLE_SCHEMA, list)
+        }
+        return {
+          databases: Array.from(map.entries()).map(([name, tables]) => ({ name, tables }))
+        }
+      },
+      close: async () => {
+        await pool.close()
+      }
+    }
+  }
+
+  private async createDmHandle(
+    conn: DbConnectionItem,
+    host: string,
+    port: number,
+    tunnel?: LocalTunnelHandle
+  ): Promise<DbRuntimeHandle> {
+    // 达梦 DM8 官方 Node 驱动 `dmdb` 为可选外挂依赖，运行时动态加载
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let dmdb: any
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      dmdb = require('dmdb')
+    } catch {
+      throw new Error(
+        '达梦 (DM8) 驱动 `dmdb` 尚未安装。请从达梦官方安装包获取 Node 驱动并在项目根目录执行 `pnpm add dmdb` 后即可直接使用（已支持组 SSH 隧道）。'
+      )
+    }
+
+    const connectString = `dm://${encodeURIComponent(conn.username || 'SYSDBA')}:${encodeURIComponent(conn.password || '')}@${host}:${port}`
+    const client = await dmdb.getConnection(connectString)
+
+    return {
+      connectionId: conn.id,
+      engine: 'dm',
+      tunnel,
+      execute: async (sql: string) => {
+        const start = Date.now()
+        const res = await client.execute(sql, [], { outFormat: dmdb.OUT_FORMAT_OBJECT })
+        const elapsed = Date.now() - start
+        const rows = (res.rows || []) as Record<string, unknown>[]
+        const columns = (res.metaData || []).map((m: { name: string }) => m.name)
+        return {
+          columns,
+          rows,
+          affectedRows: res.rowsAffected,
+          executionTimeMs: elapsed,
+          message: `返回 ${rows.length} 行`
+        }
+      },
+      getSchema: async () => {
+        const res = await client.execute(
+          `SELECT TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME`,
+          [],
+          { outFormat: dmdb.OUT_FORMAT_OBJECT }
+        )
+        const rows = (res.rows || []) as Array<{ TABLE_NAME: string }>
+        return {
+          databases: [
+            {
+              name: conn.database || 'SYSDBA',
+              tables: rows.map((r) => ({ name: r.TABLE_NAME, type: 'table' as const }))
+            }
+          ]
+        }
+      },
+      close: async () => {
+        await client.close()
+      }
+    }
+  }
+
+  async disposeAll(): Promise<void> {
+    for (const id of Array.from(this.handles.keys())) {
+      await this.disconnect(id)
+    }
+  }
+}

@@ -152,6 +152,26 @@ export interface DbSchemaTree {
   }>
 }
 
+export interface DbColumnInfo {
+  name: string
+  type: string
+  nullable: boolean
+  isPrimaryKey: boolean
+  defaultValue?: string | null
+  extra?: string
+  comment?: string
+}
+
+export interface DbTableDraftColumn {
+  name: string
+  type: string
+  nullable: boolean
+  isPrimaryKey: boolean
+  autoIncrement?: boolean
+  defaultValue?: string
+  comment?: string
+}
+
 export interface AiChatMessage {
   role: 'system' | 'user' | 'assistant'
   content: string

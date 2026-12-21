@@ -2,9 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
-import { RefreshCw, Shield, Trash2 } from 'lucide-react'
+import { History, RefreshCw, Shield, Sparkles, Trash2 } from 'lucide-react'
 import { resolveHostSshConfig } from '@shared/inheritance'
 import { useAppStore, type OpenTab } from '../store/useAppStore'
+import { getCommandSuggestions, type CommandSuggestion } from '../utils/commandSuggestions'
 
 interface TerminalPaneProps {
   tab: Extract<OpenTab, { kind: 'terminal' }>
@@ -17,7 +18,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
   const termRef = useRef<XTerm | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const sessionIdRef = useRef<string | undefined>(tab.sessionId)
+  const inputBufferRef = useRef<string>('')
+
   const [reconnectTick, setReconnectTick] = useState(0)
+  const [currentLine, setCurrentLine] = useState('')
+  const [cmdHistory, setCmdHistory] = useState<string[]>([])
+  const [hintsEnabled, setHintsEnabled] = useState(true)
 
   const host = workspace.hosts.find((h) => h.id === tab.hostId)
   const resolved = useMemo(() => {
@@ -29,6 +35,38 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
     if (!resolved?.jumpHostId) return null
     return workspace.hosts.find((h) => h.id === resolved.jumpHostId)?.name || resolved.jumpHostId
   }, [resolved?.jumpHostId, workspace.hosts])
+
+  const suggestions = useMemo(
+    () => (hintsEnabled ? getCommandSuggestions(currentLine, cmdHistory, 6) : []),
+    [hintsEnabled, currentLine, cmdHistory]
+  )
+
+  const suggestionsRef = useRef<CommandSuggestion[]>(suggestions)
+  useEffect(() => {
+    suggestionsRef.current = suggestions
+  }, [suggestions])
+
+  const applySuggestion = (suggestion: CommandSuggestion) => {
+    const sid = sessionIdRef.current
+    if (!sid) return
+    const typed = inputBufferRef.current
+    const target = suggestion.command
+    if (target.toLowerCase().startsWith(typed.toLowerCase())) {
+      const suffix = target.slice(typed.length)
+      if (suffix) {
+        window.sterm.ssh.write(sid, suffix)
+        inputBufferRef.current = target
+        setCurrentLine(target)
+      }
+    } else {
+      // 删除已输入字符再写入完整命令
+      const backspaces = '\x7f'.repeat(typed.length)
+      window.sterm.ssh.write(sid, backspaces + target)
+      inputBufferRef.current = target
+      setCurrentLine(target)
+    }
+    termRef.current?.focus()
+  }
 
   useEffect(() => {
     sessionIdRef.current = tab.sessionId
@@ -66,9 +104,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
     termRef.current = term
     fitRef.current = fit
 
+    // Alt/Option + ArrowRight 快速采纳第一条命令补全建议
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type === 'keydown' && ev.altKey && ev.key === 'ArrowRight') {
+        const first = suggestionsRef.current[0]
+        if (first) {
+          ev.preventDefault()
+          applySuggestion(first)
+          return false
+        }
+      }
+      return true
+    })
+
     const chainText = resolved?.inheritanceChain.map((g) => g.name).join(' / ') || '无分组'
-    term.writeln(`\x1b[36m[sterm]\x1b[0m 正在连接 ${host.name} (${resolved?.username}@${host.host}:${resolved?.port})...`)
-    term.writeln(`\x1b[90m[继承链] ${chainText}${jumpHostName ? ` · 跳板机: ${jumpHostName}` : ''}\x1b[0m\r\n`)
+    term.writeln(
+      `\x1b[36m[sterm]\x1b[0m 正在连接 ${host.name} (${resolved?.username}@${host.host}:${resolved?.port})...`
+    )
+    term.writeln(
+      `\x1b[90m[继承链] ${chainText}${jumpHostName ? ` · 跳板机: ${jumpHostName}` : ''}\x1b[0m\r\n`
+    )
 
     let disposed = false
     let currentSessionId = ''
@@ -104,6 +159,30 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
     const dataDisp = term.onData((data) => {
       if (currentSessionId) {
         window.sterm.ssh.write(currentSessionId, data)
+      }
+      // 跟踪当前输入行以提供实时命令提示补全
+      if (data === '\r' || data === '\n') {
+        const committed = inputBufferRef.current.trim()
+        if (committed.length >= 2) {
+          setCmdHistory((prev) => [...prev.filter((c) => c !== committed), committed].slice(-100))
+        }
+        inputBufferRef.current = ''
+        setCurrentLine('')
+      } else if (data === '\x7f' || data === '\b') {
+        inputBufferRef.current = inputBufferRef.current.slice(0, -1)
+        setCurrentLine(inputBufferRef.current)
+      } else if (data === '\x03' || data === '\x15') {
+        // Ctrl+C / Ctrl+U
+        inputBufferRef.current = ''
+        setCurrentLine('')
+      } else if (data.length === 1 && data >= ' ' && data <= '~') {
+        inputBufferRef.current += data
+        setCurrentLine(inputBufferRef.current)
+      } else if (data.startsWith('\x1b')) {
+        // 忽略方向键等 ANSI 控制序列，不污染缓冲
+      } else if (!/[\r\n\x00-\x1f]/.test(data)) {
+        inputBufferRef.current += data
+        setCurrentLine(inputBufferRef.current)
       }
     })
 
@@ -218,6 +297,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           <button
+            onClick={() => setHintsEnabled((v) => !v)}
+            className={`px-2 py-1 rounded flex items-center gap-1 ${
+              hintsEnabled
+                ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                : 'bg-surface-800 text-slate-400'
+            }`}
+            title="开关实时命令提示补全（Option/Alt + → 快速采纳）"
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>命令补全</span>
+          </button>
+          <button
             onClick={() => termRef.current?.clear()}
             className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-slate-300 flex items-center gap-1"
             title="清屏"
@@ -237,6 +328,31 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
       </div>
 
       <div ref={containerRef} className="flex-1 p-2 overflow-hidden" />
+
+      {/* 底部实时命令补全建议条 */}
+      {hintsEnabled && suggestions.length > 0 && (
+        <div className="px-3 py-1.5 bg-surface-900 border-t border-surface-800 flex items-center gap-2 overflow-x-auto shrink-0">
+          <span className="text-[10px] text-slate-500 shrink-0">
+            建议 (⌥/Alt+→ 补全):
+          </span>
+          {suggestions.map((s) => (
+            <button
+              key={s.command}
+              onClick={() => applySuggestion(s)}
+              className="px-2 py-1 rounded bg-surface-850 hover:bg-surface-700 border border-surface-700/80 text-left flex items-center gap-1.5 shrink-0 transition-colors"
+              title={`${s.command} — ${s.description}`}
+            >
+              {s.source === 'history' && (
+                <History className="w-3 h-3 text-amber-400 shrink-0" />
+              )}
+              <span className="font-mono text-[11px] text-emerald-300">{s.command}</span>
+              <span className="text-[10px] text-slate-400 max-w-[150px] truncate">
+                {s.description}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

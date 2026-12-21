@@ -7,6 +7,7 @@ import oracledb from 'oracledb'
 import initSqlJs from 'sql.js'
 import { resolveHostSshConfig } from '@shared/inheritance'
 import type {
+  DbColumnInfo,
   DbConnectionItem,
   DbQueryResult,
   DbSchemaTree,
@@ -21,6 +22,8 @@ interface DbRuntimeHandle {
   tunnel?: LocalTunnelHandle
   execute: (sql: string) => Promise<DbQueryResult>
   getSchema: () => Promise<DbSchemaTree>
+  getTableColumns?: (database: string, table: string) => Promise<DbColumnInfo[]>
+  getTableDdl?: (database: string, table: string) => Promise<string>
   close: () => Promise<void>
 }
 
@@ -218,6 +221,36 @@ export class DbManager {
     return handle.getSchema()
   }
 
+  async getTableColumns(
+    connectionId: string,
+    database: string,
+    table: string,
+    workspace: WorkspaceData
+  ): Promise<DbColumnInfo[]> {
+    if (!this.handles.has(connectionId)) {
+      await this.connect(connectionId, workspace)
+    }
+    const handle = this.handles.get(connectionId)!
+    if (!handle.getTableColumns) return []
+    return handle.getTableColumns(database, table)
+  }
+
+  async getTableDdl(
+    connectionId: string,
+    database: string,
+    table: string,
+    workspace: WorkspaceData
+  ): Promise<string> {
+    if (!this.handles.has(connectionId)) {
+      await this.connect(connectionId, workspace)
+    }
+    const handle = this.handles.get(connectionId)!
+    if (!handle.getTableDdl) {
+      return '-- 当前数据库引擎暂不支持自动导出 DDL'
+    }
+    return handle.getTableDdl(database, table)
+  }
+
   async testConnection(
     connectionId: string,
     workspace: WorkspaceData
@@ -291,13 +324,26 @@ export class DbManager {
         }
       },
       getSchema: async () => {
+        const systemDbs = new Set(['information_schema', 'mysql', 'performance_schema', 'sys'])
+        const map = new Map<string, Array<{ name: string; type: 'table' | 'view' }>>()
+
+        if (conn.database) {
+          map.set(conn.database, [])
+        } else {
+          const [dbRows] = await client.query('SHOW DATABASES')
+          for (const r of dbRows as Array<{ Database: string }>) {
+            if (!systemDbs.has(r.Database)) {
+              map.set(r.Database, [])
+            }
+          }
+        }
+
         const dbFilter = conn.database
           ? `WHERE TABLE_SCHEMA = ${mysql.escape(conn.database)}`
           : `WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')`
         const [rows] = await client.query(
-          `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES ${dbFilter} ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 500`
+          `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES ${dbFilter} ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 2000`
         )
-        const map = new Map<string, Array<{ name: string; type: 'table' | 'view' }>>()
         for (const r of rows as Array<{ TABLE_SCHEMA: string; TABLE_NAME: string; TABLE_TYPE: string }>) {
           const list = map.get(r.TABLE_SCHEMA) || []
           list.push({
@@ -309,6 +355,42 @@ export class DbManager {
         return {
           databases: Array.from(map.entries()).map(([name, tables]) => ({ name, tables }))
         }
+      },
+      getTableColumns: async (database: string, table: string) => {
+        const [rows] = await client.query(
+          `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT
+           FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+           ORDER BY ORDINAL_POSITION`,
+          [database, table]
+        )
+        return (
+          rows as Array<{
+            COLUMN_NAME: string
+            COLUMN_TYPE: string
+            IS_NULLABLE: string
+            COLUMN_KEY: string
+            COLUMN_DEFAULT: string | null
+            EXTRA: string
+            COLUMN_COMMENT: string
+          }>
+        ).map((r) => ({
+          name: r.COLUMN_NAME,
+          type: r.COLUMN_TYPE,
+          nullable: r.IS_NULLABLE === 'YES',
+          isPrimaryKey: r.COLUMN_KEY === 'PRI',
+          defaultValue: r.COLUMN_DEFAULT,
+          extra: r.EXTRA,
+          comment: r.COLUMN_COMMENT
+        }))
+      },
+      getTableDdl: async (database: string, table: string) => {
+        const safeDb = database.replace(/`/g, '``')
+        const safeTbl = table.replace(/`/g, '``')
+        const [rows] = await client.query(`SHOW CREATE TABLE \`${safeDb}\`.\`${safeTbl}\``)
+        const first = (rows as Array<Record<string, unknown>>)[0]
+        if (!first) return ''
+        return String(first['Create Table'] || first['Create View'] || '')
       },
       close: async () => {
         await client.end()
@@ -350,10 +432,16 @@ export class DbManager {
         }
       },
       getSchema: async () => {
-        const res = await client.query(
-          `SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name LIMIT 500`
+        const schemaRes = await client.query(
+          `SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_catalog', 'information_schema') AND schema_name NOT LIKE 'pg_%' ORDER BY schema_name`
         )
         const map = new Map<string, Array<{ name: string; type: 'table' | 'view' }>>()
+        for (const s of schemaRes.rows as Array<{ schema_name: string }>) {
+          map.set(s.schema_name, [])
+        }
+        const res = await client.query(
+          `SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name LIMIT 2000`
+        )
         for (const r of res.rows as Array<{ table_schema: string; table_name: string; table_type: string }>) {
           const list = map.get(r.table_schema) || []
           list.push({
@@ -365,6 +453,57 @@ export class DbManager {
         return {
           databases: Array.from(map.entries()).map(([name, tables]) => ({ name, tables }))
         }
+      },
+      getTableColumns: async (schema: string, table: string) => {
+        const res = await client.query(
+          `SELECT c.column_name, c.data_type, c.is_nullable, c.column_default,
+                  EXISTS (
+                    SELECT 1 FROM information_schema.table_constraints tc
+                    JOIN information_schema.key_column_usage kcu
+                      ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                    WHERE tc.constraint_type = 'PRIMARY KEY'
+                      AND tc.table_schema = c.table_schema
+                      AND tc.table_name = c.table_name
+                      AND kcu.column_name = c.column_name
+                  ) AS is_pk
+           FROM information_schema.columns c
+           WHERE c.table_schema = $1 AND c.table_name = $2
+           ORDER BY c.ordinal_position`,
+          [schema, table]
+        )
+        return (
+          res.rows as Array<{
+            column_name: string
+            data_type: string
+            is_nullable: string
+            column_default: string | null
+            is_pk: boolean
+          }>
+        ).map((r) => ({
+          name: r.column_name,
+          type: r.data_type,
+          nullable: r.is_nullable === 'YES',
+          isPrimaryKey: Boolean(r.is_pk),
+          defaultValue: r.column_default
+        }))
+      },
+      getTableDdl: async (schema: string, table: string) => {
+        const cols = await client.query(
+          `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position`,
+          [schema, table]
+        )
+        const lines = (
+          cols.rows as Array<{
+            column_name: string
+            data_type: string
+            is_nullable: string
+            column_default: string | null
+          }>
+        ).map(
+          (c) =>
+            `  "${c.column_name}" ${c.data_type}${c.is_nullable === 'NO' ? ' NOT NULL' : ''}${c.column_default ? ` DEFAULT ${c.column_default}` : ''}`
+        )
+        return `CREATE TABLE "${schema}"."${table}" (\n${lines.join(',\n')}\n);`
       },
       close: async () => {
         await client.end()
@@ -500,6 +639,23 @@ export class DbManager {
         return {
           databases: [{ name: conn.database || 'main', tables }]
         }
+      },
+      getTableColumns: async (_dbName: string, table: string) => {
+        const safeTbl = table.replace(/"/g, '""')
+        const results = db.exec(`PRAGMA table_info("${safeTbl}")`)
+        if (!results[0]) return []
+        return results[0].values.map((row: unknown[]) => ({
+          name: String(row[1]),
+          type: String(row[2] || 'TEXT'),
+          nullable: Number(row[3]) === 0,
+          defaultValue: row[4] !== null && row[4] !== undefined ? String(row[4]) : null,
+          isPrimaryKey: Number(row[5]) > 0
+        }))
+      },
+      getTableDdl: async (_dbName: string, table: string) => {
+        const safeTbl = table.replace(/'/g, "''")
+        const results = db.exec(`SELECT sql FROM sqlite_master WHERE name = '${safeTbl}'`)
+        return results[0]?.values?.[0]?.[0] ? String(results[0].values[0][0]) : ''
       },
       close: async () => {
         db.close()

@@ -169,6 +169,17 @@ function registerIpcHandlers(): void {
     return dbManager.getSchema(connectionId, store.getData())
   })
 
+  ipcMain.handle(
+    'db:tableColumns',
+    (_e, connectionId: string, database: string, table: string) => {
+      return dbManager.getTableColumns(connectionId, database, table, store.getData())
+    }
+  )
+
+  ipcMain.handle('db:tableDdl', (_e, connectionId: string, database: string, table: string) => {
+    return dbManager.getTableDdl(connectionId, database, table, store.getData())
+  })
+
   ipcMain.handle('db:execute', (_e, connectionId: string, sql: string) => {
     return dbManager.execute(connectionId, sql, store.getData())
   })

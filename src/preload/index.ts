@@ -3,6 +3,7 @@ import type {
   AiChatRequest,
   AiProviderConfig,
   CredentialItem,
+  DbColumnInfo,
   DbConnectionItem,
   DbQueryResult,
   DbSchemaTree,
@@ -81,6 +82,14 @@ const api = {
       ipcRenderer.invoke('db:test', connectionId),
     schema: (connectionId: string): Promise<DbSchemaTree> =>
       ipcRenderer.invoke('db:schema', connectionId),
+    tableColumns: (
+      connectionId: string,
+      database: string,
+      table: string
+    ): Promise<DbColumnInfo[]> =>
+      ipcRenderer.invoke('db:tableColumns', connectionId, database, table),
+    tableDdl: (connectionId: string, database: string, table: string): Promise<string> =>
+      ipcRenderer.invoke('db:tableDdl', connectionId, database, table),
     execute: (connectionId: string, sql: string): Promise<DbQueryResult> =>
       ipcRenderer.invoke('db:execute', connectionId, sql)
   },

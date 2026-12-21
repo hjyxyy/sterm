@@ -113,6 +113,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     value: string
   } | null>(null)
   const [savingEdits, setSavingEdits] = useState(false)
+  const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set())
   const [insertModalOpen, setInsertModalOpen] = useState(false)
   const [insertDraft, setInsertDraft] = useState<Record<string, { value: string; isNull: boolean }>>(
     {}
@@ -198,6 +199,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     setViewMode('data')
     setPendingEdits({})
     setEditingCell(null)
+    setSelectedRows(new Set())
     const sql = buildSelectSql(
       conn.engine,
       currentDbObj.name,
@@ -267,26 +269,51 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     }
   }
 
-  const handleDeleteRow = async (rowIdx: number) => {
-    if (!conn || !currentDbObj || !selectedTable || !result) return
-    const origRow = result.rows[rowIdx]
-    if (!origRow) return
-    if (!confirm(`确定删除第 ${(page - 1) * pageSize + rowIdx + 1} 行数据吗？此操作不可撤销。`)) {
+  const toggleRowSelection = (rowIdx: number) => {
+    setSelectedRows((prev) => {
+      const next = new Set(prev)
+      if (next.has(rowIdx)) next.delete(rowIdx)
+      else next.add(rowIdx)
+      return next
+    })
+  }
+
+  const toggleAllRowsSelection = () => {
+    const total = result?.rows.length || 0
+    if (total === 0) return
+    setSelectedRows((prev) => {
+      if (prev.size === total) return new Set()
+      return new Set(Array.from({ length: total }, (_, i) => i))
+    })
+  }
+
+  const handleBatchDeleteRows = async () => {
+    if (!conn || !currentDbObj || !selectedTable || !result || selectedRows.size === 0) return
+    const indices = Array.from(selectedRows).sort((a, b) => a - b)
+    if (!confirm(`确定批量删除选中的 ${indices.length} 行数据吗？此操作不可撤销。`)) {
       return
     }
+    setSavingEdits(true)
     setError(null)
     try {
-      const sql = buildDeleteRowSql(
-        conn.engine,
-        currentDbObj.name,
-        selectedTable,
-        origRow,
-        tableColumns
-      )
-      await window.sterm.db.execute(conn.id, sql)
+      for (const rowIdx of indices) {
+        const origRow = result.rows[rowIdx]
+        if (!origRow) continue
+        const sql = buildDeleteRowSql(
+          conn.engine,
+          currentDbObj.name,
+          selectedTable,
+          origRow,
+          tableColumns
+        )
+        await window.sterm.db.execute(conn.id, sql)
+      }
+      setSelectedRows(new Set())
       await openTableData(selectedTable, page)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSavingEdits(false)
     }
   }
 
@@ -492,6 +519,17 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           <table className="w-full text-left border-collapse font-mono text-xs">
             <thead className="sticky top-0 bg-surface-900 border-b border-surface-700 z-10">
               <tr>
+                {canEditData && (
+                  <th className="px-2 py-1.5 w-8 text-center">
+                    <input
+                      type="checkbox"
+                      checked={result.rows.length > 0 && selectedRows.size === result.rows.length}
+                      onChange={toggleAllRowsSelection}
+                      title="全选 / 取消全选"
+                      className="cursor-pointer accent-accent-500"
+                    />
+                  </th>
+                )}
                 <th className="px-2.5 py-1.5 text-slate-500 font-normal w-10">#</th>
                 {result.columns.map((col) => (
                   <th
@@ -501,21 +539,29 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                     {col}
                   </th>
                 ))}
-                {canEditData && (
-                  <th className="px-2 py-1.5 text-slate-500 font-normal border-l border-surface-800 w-10 text-center">
-                    操作
-                  </th>
-                )}
               </tr>
             </thead>
             <tbody>
               {result.rows.map((row, idx) => {
                 const rowEdits = pendingEdits[idx] || {}
+                const isSelected = selectedRows.has(idx)
                 return (
                   <tr
                     key={idx}
-                    className="border-b border-surface-800/70 hover:bg-surface-800/40"
+                    className={`border-b border-surface-800/70 ${
+                      isSelected ? 'bg-red-500/10' : 'hover:bg-surface-800/40'
+                    }`}
                   >
+                    {canEditData && (
+                      <td className="px-2 py-1 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleRowSelection(idx)}
+                          className="cursor-pointer accent-accent-500"
+                        />
+                      </td>
+                    )}
                     <td className="px-2.5 py-1 text-slate-500">
                       {(page - 1) * pageSize + idx + 1}
                     </td>
@@ -595,17 +641,6 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                         </td>
                       )
                     })}
-                    {canEditData && (
-                      <td className="px-2 py-1 border-l border-surface-800/60 text-center">
-                        <button
-                          onClick={() => void handleDeleteRow(idx)}
-                          className="p-1 rounded hover:bg-red-500/20 text-slate-500 hover:text-red-400"
-                          title="删除该行"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </td>
-                    )}
                   </tr>
                 )
               })}
@@ -849,6 +884,16 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                           放弃
                         </button>
                       </>
+                    )}
+                    {canEditData && selectedRows.size > 0 && (
+                      <button
+                        disabled={savingEdits}
+                        onClick={() => void handleBatchDeleteRows()}
+                        className="px-2.5 py-1 rounded bg-red-600/90 hover:bg-red-500 text-white text-[11px] font-medium flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>批量删除 ({selectedRows.size})</span>
+                      </button>
                     )}
                     {canEditData && (
                       <button

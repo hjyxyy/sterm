@@ -7,7 +7,8 @@ import {
   Settings,
   Sparkles,
   Square,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react'
 import type { AiChatMessage } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
@@ -36,8 +37,15 @@ function extractCodeBlocks(text: string): Array<{ lang: string; code: string }> 
 }
 
 export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
-  const { workspace, tabs, activeTabId, activeProviderId, setActiveProviderId, updateTab } =
-    useAppStore()
+  const {
+    workspace,
+    tabs,
+    activeTabId,
+    activeProviderId,
+    setActiveProviderId,
+    updateTab,
+    toggleAiDrawer
+  } = useAppStore()
   const [messages, setMessages] = useState<UiMessage[]>([])
   const [input, setInput] = useState('')
   const [streamingReqId, setStreamingReqId] = useState<string | null>(null)
@@ -181,6 +189,13 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
               title="配置大模型 Provider"
             >
               <Settings className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => toggleAiDrawer(false)}
+              className="p-1 rounded hover:bg-surface-800 text-slate-400 hover:text-slate-200"
+              title="收起 AI 助手"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>

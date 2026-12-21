@@ -73,7 +73,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   loading: true,
   tabs: [],
   activeTabId: null,
-  aiDrawerOpen: true,
+  aiDrawerOpen: false,
   activeProviderId: null,
 
   loadWorkspace: async () => {

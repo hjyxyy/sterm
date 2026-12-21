@@ -11,8 +11,8 @@
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
-    "pack:mac": "pnpm build && electron-builder --mac",
-    "pack:win": "pnpm build && electron-builder --win"
+    "pack:mac": "pnpm build && electron-builder --mac --publish never",
+    "pack:win": "pnpm build && electron-builder --win --publish never"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

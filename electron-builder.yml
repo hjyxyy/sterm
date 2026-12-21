@@ -1,9 +1,12 @@
 appId: com.sterm.app
 productName: sterm
+npmRebuild: false
 directories:
   buildResources: build
   output: dist
 files:
+  - 'out/**/*'
+  - 'package.json'
   - '!**/.vscode/*'
   - '!src/*'
   - '!electron.vite.config.*'
@@ -11,10 +14,12 @@ files:
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
 mac:
   category: public.app-category.developer-tools
+  artifactName: '${productName}-${version}-mac-${arch}.${ext}'
   target:
     - dmg
     - zip
 win:
+  artifactName: '${productName}-${version}-win-${arch}.${ext}'
   target:
     - nsis
     - zip

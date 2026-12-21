@@ -282,7 +282,8 @@ export class DbManager {
       password: conn.password || '',
       database: conn.database || undefined,
       ssl: conn.ssl ? { rejectUnauthorized: false } : undefined,
-      multipleStatements: true
+      multipleStatements: true,
+      dateStrings: true
     })
 
     return {
@@ -358,30 +359,29 @@ export class DbManager {
       },
       getTableColumns: async (database: string, table: string) => {
         const [rows] = await client.query(
-          `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT
+          `SELECT COLUMN_NAME AS col_name,
+                  COLUMN_TYPE AS col_type,
+                  IS_NULLABLE AS is_nullable,
+                  COLUMN_KEY AS col_key,
+                  COLUMN_DEFAULT AS col_default,
+                  EXTRA AS col_extra,
+                  COLUMN_COMMENT AS col_comment
            FROM information_schema.COLUMNS
            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
            ORDER BY ORDINAL_POSITION`,
           [database, table]
         )
-        return (
-          rows as Array<{
-            COLUMN_NAME: string
-            COLUMN_TYPE: string
-            IS_NULLABLE: string
-            COLUMN_KEY: string
-            COLUMN_DEFAULT: string | null
-            EXTRA: string
-            COLUMN_COMMENT: string
-          }>
-        ).map((r) => ({
-          name: r.COLUMN_NAME,
-          type: r.COLUMN_TYPE,
-          nullable: r.IS_NULLABLE === 'YES',
-          isPrimaryKey: r.COLUMN_KEY === 'PRI',
-          defaultValue: r.COLUMN_DEFAULT,
-          extra: r.EXTRA,
-          comment: r.COLUMN_COMMENT
+        return (rows as Array<Record<string, unknown>>).map((r) => ({
+          name: String(r.col_name ?? r.COLUMN_NAME ?? ''),
+          type: String(r.col_type ?? r.COLUMN_TYPE ?? ''),
+          nullable: String(r.is_nullable ?? r.IS_NULLABLE ?? 'YES') === 'YES',
+          isPrimaryKey: String(r.col_key ?? r.COLUMN_KEY ?? '') === 'PRI',
+          defaultValue:
+            r.col_default !== undefined
+              ? (r.col_default as string | null)
+              : ((r.COLUMN_DEFAULT as string | null) ?? null),
+          extra: String(r.col_extra ?? r.EXTRA ?? ''),
+          comment: String(r.col_comment ?? r.COLUMN_COMMENT ?? '')
         }))
       },
       getTableDdl: async (database: string, table: string) => {

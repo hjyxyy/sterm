@@ -16,7 +16,9 @@ export function formatSqlLiteral(val: unknown): string {
   if (typeof val === 'number' && Number.isFinite(val)) return String(val)
   if (typeof val === 'boolean') return val ? '1' : '0'
   if (val instanceof Date) {
-    return `'${val.toISOString().slice(0, 19).replace('T', ' ')}'`
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const local = `${val.getFullYear()}-${pad(val.getMonth() + 1)}-${pad(val.getDate())} ${pad(val.getHours())}:${pad(val.getMinutes())}:${pad(val.getSeconds())}`
+    return `'${local}'`
   }
   const str = typeof val === 'object' ? JSON.stringify(val) : String(val)
   return `'${str.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`

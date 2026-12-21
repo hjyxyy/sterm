@@ -246,6 +246,8 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     setSavingEdits(true)
     setError(null)
     try {
+      let totalAffected = 0
+      let lastSql = ''
       for (const [idxStr, changes] of entries) {
         const origRow = result.rows[Number(idxStr)]
         if (!origRow) continue
@@ -257,7 +259,13 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           changes,
           tableColumns
         )
-        await window.sterm.db.execute(conn.id, sql)
+        lastSql = sql
+        const res = await window.sterm.db.execute(conn.id, sql)
+        totalAffected += res.affectedRows ?? 1
+      }
+      if (totalAffected === 0) {
+        setError(`未匹配到可更新的行（影响 0 行）。执行语句：${lastSql}`)
+        return
       }
       setPendingEdits({})
       setEditingCell(null)
@@ -296,6 +304,8 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     setSavingEdits(true)
     setError(null)
     try {
+      let totalDeleted = 0
+      let lastSql = ''
       for (const rowIdx of indices) {
         const origRow = result.rows[rowIdx]
         if (!origRow) continue
@@ -306,7 +316,13 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           origRow,
           tableColumns
         )
-        await window.sterm.db.execute(conn.id, sql)
+        lastSql = sql
+        const res = await window.sterm.db.execute(conn.id, sql)
+        totalDeleted += res.affectedRows ?? 1
+      }
+      if (totalDeleted === 0) {
+        setError(`删除未生效（影响 0 行），请检查该表是否包含主键或字段值已变更。执行语句：${lastSql}`)
+        return
       }
       setSelectedRows(new Set())
       await openTableData(selectedTable, page)

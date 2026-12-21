@@ -283,7 +283,9 @@ export class DbManager {
       database: conn.database || undefined,
       ssl: conn.ssl ? { rejectUnauthorized: false } : undefined,
       multipleStatements: true,
-      dateStrings: true
+      dateStrings: true,
+      supportBigNumbers: true,
+      bigNumberStrings: true
     })
 
     return {

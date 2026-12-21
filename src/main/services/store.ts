@@ -11,6 +11,7 @@ import type {
   SshHostItem,
   WorkspaceData
 } from '@shared/types'
+import { createDefaultAiProviders, mergeMissingBuiltinProviders } from '@shared/aiPresets'
 import { decryptSecret, encryptSecret } from './crypto'
 
 function createDefaultWorkspace(): WorkspaceData {
@@ -105,26 +106,7 @@ function createDefaultWorkspace(): WorkspaceData {
         updatedAt: now
       }
     ],
-    aiProviders: [
-      {
-        id: uuidv4(),
-        name: '本地 Ollama (Qwen2.5)',
-        baseUrl: 'http://127.0.0.1:11434/v1',
-        apiKey: 'ollama',
-        model: 'qwen2.5-coder:7b',
-        temperature: 0.2,
-        isDefault: true
-      },
-      {
-        id: uuidv4(),
-        name: 'OpenAI 兼容接口 (DeepSeek / 内网 vLLM)',
-        baseUrl: 'https://api.deepseek.com/v1',
-        apiKey: '',
-        model: 'deepseek-chat',
-        temperature: 0.2,
-        isDefault: false
-      }
-    ]
+    aiProviders: createDefaultAiProviders()
   }
 }
 
@@ -212,7 +194,13 @@ export class WorkspaceStore {
     try {
       const raw = readFileSync(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as WorkspaceData
-      this.cache = decryptWorkspace(parsed)
+      const decrypted = decryptWorkspace(parsed)
+      const merged = mergeMissingBuiltinProviders(decrypted.aiProviders || [])
+      if (merged.changed) {
+        decrypted.aiProviders = merged.providers
+        this.saveData(decrypted)
+      }
+      this.cache = decrypted
       return this.cache
     } catch {
       const fallback = createDefaultWorkspace()

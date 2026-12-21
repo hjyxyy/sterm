@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { KeyRound, Plus, Sparkles, Trash2, X } from 'lucide-react'
+import { BUILTIN_AI_PRESETS, type AiProviderPreset } from '@shared/aiPresets'
 import type { AiProviderConfig, SshAuthType } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
@@ -143,6 +144,21 @@ export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
     ])
   }
 
+  const addFromPreset = (preset: AiProviderPreset) => {
+    setProviders((prev) => [
+      ...prev,
+      {
+        id: `preset-${preset.key}-${Date.now()}`,
+        name: preset.name,
+        baseUrl: preset.baseUrl,
+        apiKey: preset.apiKeyPlaceholder || '',
+        model: preset.model,
+        temperature: preset.temperature ?? 0.2,
+        isDefault: prev.length === 0
+      }
+    ])
+  }
+
   const updateProvider = (id: string, patch: Partial<AiProviderConfig>) => {
     setProviders((prev) =>
       prev.map((p) => {
@@ -182,6 +198,24 @@ export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         </div>
 
         <div className="p-4 overflow-y-auto space-y-3 text-xs">
+          <div className="p-2.5 rounded-lg bg-surface-950/80 border border-surface-800 space-y-2">
+            <div className="text-[11px] font-medium text-slate-300">
+              一键添加通用大模型预设（已自动填好官方兼容 Base URL 与模型名）：
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {BUILTIN_AI_PRESETS.map((preset) => (
+                <button
+                  key={preset.key}
+                  type="button"
+                  onClick={() => addFromPreset(preset)}
+                  className="px-2 py-1 rounded-md bg-surface-800 hover:bg-accent-600/30 border border-surface-700 hover:border-accent-500/50 text-[11px] text-slate-200 transition-colors"
+                >
+                  + {preset.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {providers.map((p) => (
             <div
               key={p.id}

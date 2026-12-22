@@ -10,6 +10,7 @@ import {
   Trash2,
   X
 } from 'lucide-react'
+import { isProviderConfigured } from '@shared/aiPresets'
 import type { AiChatMessage } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
@@ -50,6 +51,22 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
   const [input, setInput] = useState('')
   const [streamingReqId, setStreamingReqId] = useState<string | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
+
+  const configuredProviders = useMemo(
+    () => workspace.aiProviders.filter(isProviderConfigured),
+    [workspace.aiProviders]
+  )
+
+  useEffect(() => {
+    if (configuredProviders.length === 0) {
+      if (activeProviderId !== null) setActiveProviderId(null)
+      return
+    }
+    if (!configuredProviders.some((p) => p.id === activeProviderId)) {
+      const def = configuredProviders.find((p) => p.isDefault) || configuredProviders[0]
+      setActiveProviderId(def.id)
+    }
+  }, [configuredProviders, activeProviderId, setActiveProviderId])
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) || null,
@@ -200,18 +217,27 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
           </div>
         </div>
 
-        <select
-          value={activeProviderId || ''}
-          onChange={(e) => setActiveProviderId(e.target.value)}
-          className="w-full bg-surface-950 border border-surface-700 rounded-md px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-accent-500"
-        >
-          {workspace.aiProviders.length === 0 && <option value="">未配置模型 Provider</option>}
-          {workspace.aiProviders.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name} ({p.model})
-            </option>
-          ))}
-        </select>
+        {configuredProviders.length === 0 ? (
+          <button
+            onClick={onOpenAiSettings}
+            className="w-full py-1.5 px-2.5 rounded-md bg-surface-950 border border-dashed border-surface-700 hover:border-accent-500 text-[11px] text-slate-400 hover:text-slate-200 text-left flex items-center justify-between transition-colors"
+          >
+            <span>尚未配置模型，点击配置 API Key</span>
+            <Settings className="w-3.5 h-3.5 text-accent-400 shrink-0" />
+          </button>
+        ) : (
+          <select
+            value={activeProviderId || ''}
+            onChange={(e) => setActiveProviderId(e.target.value)}
+            className="w-full bg-surface-950 border border-surface-700 rounded-md px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-accent-500"
+          >
+            {configuredProviders.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.model})
+              </option>
+            ))}
+          </select>
+        )}
 
         <div className="text-[10px] text-slate-400 flex items-center justify-between">
           <span>

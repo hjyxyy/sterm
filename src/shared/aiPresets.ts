@@ -86,15 +86,28 @@ export const BUILTIN_AI_PRESETS: AiProviderPreset[] = [
   }
 ]
 
+export function isProviderConfigured(p: AiProviderConfig): boolean {
+  if (!p.baseUrl?.trim() || !p.model?.trim()) return false
+  if (p.enabled === false) return false
+  const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(p.baseUrl.trim())
+  if (isLocal) {
+    // 本地模型仅当用户显式开启 (enabled === true) 才展示，避免默认未部署的 Ollama 占位
+    return p.enabled === true
+  }
+  // 云端模型必须填写了有效 API Key 才展示
+  return Boolean(p.apiKey && p.apiKey.trim().length > 0)
+}
+
 export function createDefaultAiProviders(): AiProviderConfig[] {
   return BUILTIN_AI_PRESETS.filter((p) => p.defaultInclude).map((p, idx) => ({
     id: `preset-${p.key}`,
     name: p.name,
     baseUrl: p.baseUrl,
-    apiKey: p.apiKeyPlaceholder || '',
+    apiKey: '',
     model: p.model,
     temperature: p.temperature ?? 0.2,
-    isDefault: idx === 0
+    isDefault: idx === 0,
+    enabled: false
   }))
 }
 
@@ -119,10 +132,11 @@ export function mergeMissingBuiltinProviders(existing: AiProviderConfig[]): {
         id: `preset-${preset.key}`,
         name: preset.name,
         baseUrl: preset.baseUrl,
-        apiKey: preset.apiKeyPlaceholder || '',
+        apiKey: '',
         model: preset.model,
         temperature: preset.temperature ?? 0.2,
-        isDefault: result.length === 0
+        isDefault: result.length === 0,
+        enabled: false
       })
       changed = true
     }

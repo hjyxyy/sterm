@@ -98,6 +98,7 @@ export interface AiProviderConfig {
   model: string
   temperature?: number
   isDefault?: boolean
+  enabled?: boolean
 }
 
 export interface WorkspaceData {

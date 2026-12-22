@@ -1,6 +1,10 @@
 import React, { useState } from 'react'
 import { CheckCircle2, FileKey2, FolderOpen, KeyRound, Lock, Plus, Sparkles, Trash2, X } from 'lucide-react'
-import { BUILTIN_AI_PRESETS, type AiProviderPreset } from '@shared/aiPresets'
+import {
+  BUILTIN_AI_PRESETS,
+  isProviderConfigured,
+  type AiProviderPreset
+} from '@shared/aiPresets'
 import type { AiProviderConfig, SshAuthType, VaultMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
@@ -139,7 +143,8 @@ export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         apiKey: '',
         model: 'qwen2.5-coder:7b',
         temperature: 0.2,
-        isDefault: prev.length === 0
+        isDefault: prev.length === 0,
+        enabled: true
       }
     ])
   }
@@ -154,7 +159,8 @@ export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         apiKey: preset.apiKeyPlaceholder || '',
         model: preset.model,
         temperature: preset.temperature ?? 0.2,
-        isDefault: prev.length === 0
+        isDefault: prev.length === 0,
+        enabled: true
       }
     ])
   }
@@ -216,66 +222,92 @@ export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
             </div>
           </div>
 
-          {providers.map((p) => (
-            <div
-              key={p.id}
-              className="p-3 rounded-lg bg-surface-950 border border-surface-800 space-y-2.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <input
-                  value={p.name}
-                  onChange={(e) => updateProvider(p.id, { name: e.target.value })}
-                  className="flex-1 bg-surface-900 border border-surface-700 rounded px-2 py-1 text-slate-100 font-medium"
-                />
-                <label className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer">
+          {providers.map((p) => {
+            const active = isProviderConfigured(p)
+            return (
+              <div
+                key={p.id}
+                className={`p-3 rounded-lg bg-surface-950 border space-y-2.5 ${
+                  active ? 'border-emerald-500/40' : 'border-surface-800 opacity-85'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
                   <input
-                    type="radio"
-                    name="default-ai"
-                    checked={Boolean(p.isDefault)}
-                    onChange={() => updateProvider(p.id, { isDefault: true })}
+                    value={p.name}
+                    onChange={(e) => updateProvider(p.id, { name: e.target.value })}
+                    className="flex-1 bg-surface-900 border border-surface-700 rounded px-2 py-1 text-slate-100 font-medium"
                   />
-                  默认
-                </label>
-                <button
-                  onClick={() => removeProvider(p.id)}
-                  className="p-1 rounded hover:bg-red-500/20 text-red-400"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
+                  <label
+                    className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer shrink-0"
+                    title="勾选并在下方填好 API Key（本地模型直接勾选）后将在 AI 助手下拉框显示"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={p.enabled !== false && (active || p.enabled === true)}
+                      onChange={(e) => updateProvider(p.id, { enabled: e.target.checked })}
+                    />
+                    启用
+                  </label>
+                  <label className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer shrink-0">
+                    <input
+                      type="radio"
+                      name="default-ai"
+                      checked={Boolean(p.isDefault)}
+                      onChange={() => updateProvider(p.id, { isDefault: true })}
+                    />
+                    默认
+                  </label>
+                  <button
+                    onClick={() => removeProvider(p.id)}
+                    className="p-1 rounded hover:bg-red-500/20 text-red-400"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-slate-400 mb-0.5">
+                      Base URL (支持 Ollama / vLLM / DeepSeek / OpenAI)
+                    </label>
+                    <input
+                      value={p.baseUrl}
+                      onChange={(e) => updateProvider(p.id, { baseUrl: e.target.value })}
+                      className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-slate-400 mb-0.5">模型名称 (Model)</label>
+                    <input
+                      value={p.model}
+                      onChange={(e) => updateProvider(p.id, { model: e.target.value })}
+                      className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
+                    />
+                  </div>
+                </div>
                 <div>
-                  <label className="block text-[10px] text-slate-400 mb-0.5">
-                    Base URL (支持 Ollama / vLLM / DeepSeek / OpenAI)
+                  <label className="flex items-center justify-between text-[10px] text-slate-400 mb-0.5">
+                    <span>API Key（填写后自动在 AI 助手中启用展示，本地模型可留空并勾选「启用」）</span>
+                    {active ? (
+                      <span className="text-emerald-400">已启用</span>
+                    ) : (
+                      <span className="text-slate-500">未配置（不在下拉框展示）</span>
+                    )}
                   </label>
                   <input
-                    value={p.baseUrl}
-                    onChange={(e) => updateProvider(p.id, { baseUrl: e.target.value })}
-                    className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-slate-400 mb-0.5">模型名称 (Model)</label>
-                  <input
-                    value={p.model}
-                    onChange={(e) => updateProvider(p.id, { model: e.target.value })}
+                    type="password"
+                    value={p.apiKey}
+                    onChange={(e) =>
+                      updateProvider(p.id, {
+                        apiKey: e.target.value,
+                        enabled: e.target.value.trim() ? true : p.enabled
+                      })
+                    }
                     className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
                   />
                 </div>
               </div>
-              <div>
-                <label className="block text-[10px] text-slate-400 mb-0.5">
-                  API Key（AES-256 加密保存，内网免鉴权可留空或填 ollama）
-                </label>
-                <input
-                  type="password"
-                  value={p.apiKey}
-                  onChange={(e) => updateProvider(p.id, { apiKey: e.target.value })}
-                  className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
-                />
-              </div>
-            </div>
-          ))}
+            )
+          })}
 
           <button
             onClick={addProvider}

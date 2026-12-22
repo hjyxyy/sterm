@@ -190,6 +190,24 @@ export interface AiChatRequest {
   }
 }
 
+export interface SftpEntry {
+  name: string
+  path: string
+  isDir: boolean
+  size: number
+  modifyTime: number
+  permissions?: string
+}
+
+export interface SftpTransferProgress {
+  sessionId: string
+  direction: 'upload' | 'download'
+  fileName: string
+  transferred: number
+  total: number
+  percent: number
+}
+
 export const DB_DEFAULT_PORTS: Record<DbEngine, number> = {
   mysql: 3306,
   postgres: 5432,

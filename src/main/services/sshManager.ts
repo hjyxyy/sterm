@@ -1,8 +1,9 @@
 import { createServer, type Server } from 'net'
-import { Client, type ClientChannel, type ConnectConfig } from 'ssh2'
+import { posix as posixPath } from 'path'
+import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2'
 import { v4 as uuidv4 } from 'uuid'
 import { resolveHostSshConfig } from '@shared/inheritance'
-import type { ResolvedSshConfig, WorkspaceData } from '@shared/types'
+import type { ResolvedSshConfig, SftpEntry, WorkspaceData } from '@shared/types'
 
 export interface SshSessionCallbacks {
   onData: (data: string) => void
@@ -14,6 +15,7 @@ interface ActiveSession {
   id: string
   clients: Client[]
   stream: ClientChannel
+  sftp?: SFTPWrapper
 }
 
 export interface LocalTunnelHandle {
@@ -216,6 +218,11 @@ export class SshManager {
     if (!session) return
     this.sessions.delete(sessionId)
     try {
+      session.sftp?.end()
+    } catch {
+      // ignore
+    }
+    try {
       session.stream.end()
     } catch {
       // ignore
@@ -227,6 +234,162 @@ export class SshManager {
         // ignore
       }
     }
+  }
+
+  private async getSftp(sessionId: string): Promise<SFTPWrapper> {
+    const session = this.sessions.get(sessionId)
+    if (!session) {
+      throw new Error('SSH 会话未连接或已关闭，请先连接终端')
+    }
+    if (session.sftp) return session.sftp
+    const targetClient = session.clients[session.clients.length - 1]
+    const sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
+      targetClient.sftp((err, wrapper) => {
+        if (err) return reject(err)
+        resolve(wrapper)
+      })
+    })
+    session.sftp = sftp
+    sftp.on('close', () => {
+      if (session.sftp === sftp) {
+        session.sftp = undefined
+      }
+    })
+    return sftp
+  }
+
+  async sftpList(
+    sessionId: string,
+    dirPath?: string
+  ): Promise<{ cwd: string; entries: SftpEntry[] }> {
+    const sftp = await this.getSftp(sessionId)
+    const cwd =
+      dirPath && dirPath.trim()
+        ? dirPath.trim()
+        : await new Promise<string>((resolve, reject) => {
+            sftp.realpath('.', (err, absPath) => {
+              if (err) return reject(err)
+              resolve(absPath || '/')
+            })
+          })
+
+    const rawList = await new Promise<
+      Array<{
+        filename: string
+        longname: string
+        attrs: { size: number; mtime: number; mode: number }
+      }>
+    >((resolve, reject) => {
+      sftp.readdir(cwd, (err, list) => {
+        if (err) return reject(err)
+        resolve(list || [])
+      })
+    })
+
+    const entries: SftpEntry[] = rawList
+      .filter((item) => item.filename !== '.' && item.filename !== '..')
+      .map((item) => {
+        const isDir = (item.attrs.mode & 0o170000) === 0o040000 || item.longname.startsWith('d')
+        return {
+          name: item.filename,
+          path: posixPath.join(cwd, item.filename),
+          isDir,
+          size: item.attrs.size || 0,
+          modifyTime: (item.attrs.mtime || 0) * 1000,
+          permissions: item.longname.split(/\s+/)[0] || ''
+        }
+      })
+      .sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+        return a.name.localeCompare(b.name)
+      })
+
+    return { cwd, entries }
+  }
+
+  async sftpUpload(
+    sessionId: string,
+    localPath: string,
+    remotePath: string,
+    onProgress?: (transferred: number, total: number) => void
+  ): Promise<void> {
+    const sftp = await this.getSftp(sessionId)
+    await new Promise<void>((resolve, reject) => {
+      sftp.fastPut(
+        localPath,
+        remotePath,
+        {
+          step: (transferred, _chunk, total) => {
+            onProgress?.(transferred, total)
+          }
+        },
+        (err) => {
+          if (err) return reject(err)
+          resolve()
+        }
+      )
+    })
+  }
+
+  async sftpDownload(
+    sessionId: string,
+    remotePath: string,
+    localPath: string,
+    onProgress?: (transferred: number, total: number) => void
+  ): Promise<void> {
+    const sftp = await this.getSftp(sessionId)
+    await new Promise<void>((resolve, reject) => {
+      sftp.fastGet(
+        remotePath,
+        localPath,
+        {
+          step: (transferred, _chunk, total) => {
+            onProgress?.(transferred, total)
+          }
+        },
+        (err) => {
+          if (err) return reject(err)
+          resolve()
+        }
+      )
+    })
+  }
+
+  async sftpMkdir(sessionId: string, remotePath: string): Promise<void> {
+    const sftp = await this.getSftp(sessionId)
+    await new Promise<void>((resolve, reject) => {
+      sftp.mkdir(remotePath, (err) => {
+        if (err) return reject(err)
+        resolve()
+      })
+    })
+  }
+
+  async sftpDelete(sessionId: string, remotePath: string, isDir: boolean): Promise<void> {
+    const sftp = await this.getSftp(sessionId)
+    await new Promise<void>((resolve, reject) => {
+      if (isDir) {
+        sftp.rmdir(remotePath, (err) => {
+          if (err) return reject(err)
+          resolve()
+        })
+      } else {
+        sftp.unlink(remotePath, (err) => {
+          if (err) return reject(err)
+          resolve()
+        })
+      }
+    })
+  }
+
+  async sftpRename(sessionId: string, oldPath: string, newPath: string): Promise<void> {
+    const sftp = await this.getSftp(sessionId)
+    await new Promise<void>((resolve, reject) => {
+      sftp.rename(oldPath, newPath, (err) => {
+        if (err) return reject(err)
+        resolve()
+      })
+    })
   }
 
   async testConnection(hostId: string, workspace: WorkspaceData): Promise<{ ok: boolean; latencyMs: number; message: string }> {

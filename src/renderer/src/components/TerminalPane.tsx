@@ -2,10 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
-import { History, RefreshCw, Shield, Sparkles, Trash2 } from 'lucide-react'
+import { FolderOpen, History, RefreshCw, Shield, Sparkles, Trash2 } from 'lucide-react'
 import { resolveHostSshConfig } from '@shared/inheritance'
 import { useAppStore, type OpenTab } from '../store/useAppStore'
 import { getCommandSuggestions, type CommandSuggestion } from '../utils/commandSuggestions'
+import { SftpDrawer } from './SftpDrawer'
 
 interface TerminalPaneProps {
   tab: Extract<OpenTab, { kind: 'terminal' }>
@@ -24,6 +25,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
   const [currentLine, setCurrentLine] = useState('')
   const [cmdHistory, setCmdHistory] = useState<string[]>([])
   const [hintsEnabled, setHintsEnabled] = useState(true)
+  const [sftpOpen, setSftpOpen] = useState(false)
   const [ghostDismissed, setGhostDismissed] = useState(false)
   const [cursorPos, setCursorPos] = useState<{
     left: number
@@ -356,6 +358,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           <button
+            onClick={() => setSftpOpen((v) => !v)}
+            className={`px-2 py-1 rounded flex items-center gap-1 ${
+              sftpOpen
+                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                : 'bg-surface-800 hover:bg-surface-700 text-slate-200'
+            }`}
+            title="展开/收起右侧 SFTP 文件传输面板"
+          >
+            <FolderOpen className="w-3 h-3" />
+            <span>SFTP 文件</span>
+          </button>
+          <button
             onClick={() => setHintsEnabled((v) => !v)}
             className={`px-2 py-1 rounded flex items-center gap-1 ${
               hintsEnabled
@@ -386,51 +400,69 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
         </div>
       </div>
 
-      <div className="flex-1 relative overflow-hidden">
-        <div ref={containerRef} className="h-full w-full p-2 overflow-hidden" />
-        {/* 行内淡灰色幽灵补全提示（紧贴光标正后方，按 → 直接采纳） */}
-        {ghostSuggestion && cursorPos && tab.status === 'connected' && (
-          <span
-            aria-hidden="true"
-            style={{
-              left: `${cursorPos.left}px`,
-              top: `${cursorPos.top}px`,
-              lineHeight: `${cursorPos.cellHeight}px`,
-              height: `${cursorPos.cellHeight}px`,
-              fontSize: '13px',
-              fontFamily: "'JetBrains Mono', Menlo, Monaco, Consolas, monospace"
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div className="flex-1 flex flex-col min-w-0">
+          <div className="flex-1 relative overflow-hidden">
+            <div ref={containerRef} className="h-full w-full p-2 overflow-hidden" />
+            {/* 行内淡灰色幽灵补全提示（紧贴光标正后方，按 → 直接采纳） */}
+            {ghostSuggestion && cursorPos && tab.status === 'connected' && (
+              <span
+                aria-hidden="true"
+                style={{
+                  left: `${cursorPos.left}px`,
+                  top: `${cursorPos.top}px`,
+                  lineHeight: `${cursorPos.cellHeight}px`,
+                  height: `${cursorPos.cellHeight}px`,
+                  fontSize: '13px',
+                  fontFamily: "'JetBrains Mono', Menlo, Monaco, Consolas, monospace"
+                }}
+                className="pointer-events-none select-none absolute z-20 whitespace-pre text-slate-500/75"
+              >
+                {ghostSuggestion.suffix}
+              </span>
+            )}
+          </div>
+
+          {/* 底部实时命令补全建议条（保留多候选列表） */}
+          {hintsEnabled && suggestions.length > 0 && (
+            <div className="px-3 py-1.5 bg-surface-900 border-t border-surface-800 flex items-center gap-2 overflow-x-auto shrink-0">
+              <span className="text-[10px] text-slate-500 shrink-0">
+                建议 (按 → 补全):
+              </span>
+              {suggestions.map((s) => (
+                <button
+                  key={s.command}
+                  onClick={() => applySuggestion(s)}
+                  className="px-2 py-1 rounded bg-surface-850 hover:bg-surface-700 border border-surface-700/80 text-left flex items-center gap-1.5 shrink-0 transition-colors"
+                  title={`${s.command} — ${s.description}`}
+                >
+                  {s.source === 'history' && (
+                    <History className="w-3 h-3 text-amber-400 shrink-0" />
+                  )}
+                  <span className="font-mono text-[11px] text-emerald-300">{s.command}</span>
+                  <span className="text-[10px] text-slate-400 max-w-[150px] truncate">
+                    {s.description}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {sftpOpen && (
+          <SftpDrawer
+            sessionId={tab.sessionId}
+            connected={tab.status === 'connected'}
+            onClose={() => setSftpOpen(false)}
+            onSendToTerminal={(cmd) => {
+              if (sessionIdRef.current) {
+                window.sterm.ssh.write(sessionIdRef.current, cmd)
+                termRef.current?.focus()
+              }
             }}
-            className="pointer-events-none select-none absolute z-20 whitespace-pre text-slate-500/75"
-          >
-            {ghostSuggestion.suffix}
-          </span>
+          />
         )}
       </div>
-
-      {/* 底部实时命令补全建议条（保留多候选列表） */}
-      {hintsEnabled && suggestions.length > 0 && (
-        <div className="px-3 py-1.5 bg-surface-900 border-t border-surface-800 flex items-center gap-2 overflow-x-auto shrink-0">
-          <span className="text-[10px] text-slate-500 shrink-0">
-            建议 (按 → 补全):
-          </span>
-          {suggestions.map((s) => (
-            <button
-              key={s.command}
-              onClick={() => applySuggestion(s)}
-              className="px-2 py-1 rounded bg-surface-850 hover:bg-surface-700 border border-surface-700/80 text-left flex items-center gap-1.5 shrink-0 transition-colors"
-              title={`${s.command} — ${s.description}`}
-            >
-              {s.source === 'history' && (
-                <History className="w-3 h-3 text-amber-400 shrink-0" />
-              )}
-              <span className="font-mono text-[11px] text-emerald-300">{s.command}</span>
-              <span className="text-[10px] text-slate-400 max-w-[150px] truncate">
-                {s.description}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   )
 }

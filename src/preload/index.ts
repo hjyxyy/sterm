@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
   AiChatRequest,
   AiProviderConfig,
@@ -9,6 +9,8 @@ import type {
   DbSchemaTree,
   GroupItem,
   ResolvedSshConfig,
+  SftpEntry,
+  SftpTransferProgress,
   SshHostItem,
   WorkspaceData
 } from '@shared/types'
@@ -70,6 +72,40 @@ const api = {
       const listener = (_e: unknown, payload: { sessionId: string; message: string }) => cb(payload)
       ipcRenderer.on('ssh:error', listener)
       return () => ipcRenderer.removeListener('ssh:error', listener)
+    }
+  },
+
+  sftp: {
+    list: (
+      sessionId: string,
+      dirPath?: string
+    ): Promise<{ cwd: string; entries: SftpEntry[] }> =>
+      ipcRenderer.invoke('sftp:list', sessionId, dirPath),
+    uploadDialog: (sessionId: string, remoteDir: string): Promise<{ uploaded: string[] }> =>
+      ipcRenderer.invoke('sftp:uploadDialog', sessionId, remoteDir),
+    uploadFiles: (
+      sessionId: string,
+      remoteDir: string,
+      localPaths: string[]
+    ): Promise<{ uploaded: string[] }> =>
+      ipcRenderer.invoke('sftp:uploadFiles', sessionId, remoteDir, localPaths),
+    download: (
+      sessionId: string,
+      remotePath: string,
+      fileName: string
+    ): Promise<{ savedPath?: string; canceled: boolean }> =>
+      ipcRenderer.invoke('sftp:download', sessionId, remotePath, fileName),
+    mkdir: (sessionId: string, remotePath: string): Promise<void> =>
+      ipcRenderer.invoke('sftp:mkdir', sessionId, remotePath),
+    delete: (sessionId: string, remotePath: string, isDir: boolean): Promise<void> =>
+      ipcRenderer.invoke('sftp:delete', sessionId, remotePath, isDir),
+    rename: (sessionId: string, oldPath: string, newPath: string): Promise<void> =>
+      ipcRenderer.invoke('sftp:rename', sessionId, oldPath, newPath),
+    getPathForFile: (file: File): string => webUtils.getPathForFile(file),
+    onProgress: (cb: (payload: SftpTransferProgress) => void): (() => void) => {
+      const listener = (_e: unknown, payload: SftpTransferProgress) => cb(payload)
+      ipcRenderer.on('sftp:progress', listener)
+      return () => ipcRenderer.removeListener('sftp:progress', listener)
     }
   },
 

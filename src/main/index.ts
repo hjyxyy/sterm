@@ -1,5 +1,5 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
-import { join } from 'path'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { basename, join, posix as posixPath } from 'path'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { resolveHostSshConfig } from '@shared/inheritance'
 import type {
@@ -150,6 +150,122 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('ssh:test', (_e, hostId: string) => {
     return sshManager.testConnection(hostId, store.getData())
+  })
+
+  // SFTP (reuses active SSH session)
+  ipcMain.handle('sftp:list', (_e, sessionId: string, dirPath?: string) => {
+    return sshManager.sftpList(sessionId, dirPath)
+  })
+
+  ipcMain.handle(
+    'sftp:uploadDialog',
+    async (event, sessionId: string, remoteDir: string): Promise<{ uploaded: string[] }> => {
+      const sender = event.sender
+      const win = BrowserWindow.fromWebContents(sender) || mainWindow
+      const res = await dialog.showOpenDialog(win!, {
+        title: '选择要上传的文件',
+        properties: ['openFile', 'multiSelections']
+      })
+      if (res.canceled || res.filePaths.length === 0) {
+        return { uploaded: [] }
+      }
+      const uploaded: string[] = []
+      for (const localPath of res.filePaths) {
+        const fileName = basename(localPath)
+        const remotePath = posixPath.join(remoteDir, fileName)
+        await sshManager.sftpUpload(sessionId, localPath, remotePath, (transferred, total) => {
+          if (!sender.isDestroyed()) {
+            sender.send('sftp:progress', {
+              sessionId,
+              direction: 'upload',
+              fileName,
+              transferred,
+              total,
+              percent: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 100
+            })
+          }
+        })
+        uploaded.push(fileName)
+      }
+      return { uploaded }
+    }
+  )
+
+  ipcMain.handle(
+    'sftp:uploadFiles',
+    async (
+      event,
+      sessionId: string,
+      remoteDir: string,
+      localPaths: string[]
+    ): Promise<{ uploaded: string[] }> => {
+      const sender = event.sender
+      const uploaded: string[] = []
+      for (const localPath of localPaths) {
+        if (!localPath) continue
+        const fileName = basename(localPath)
+        const remotePath = posixPath.join(remoteDir, fileName)
+        await sshManager.sftpUpload(sessionId, localPath, remotePath, (transferred, total) => {
+          if (!sender.isDestroyed()) {
+            sender.send('sftp:progress', {
+              sessionId,
+              direction: 'upload',
+              fileName,
+              transferred,
+              total,
+              percent: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 100
+            })
+          }
+        })
+        uploaded.push(fileName)
+      }
+      return { uploaded }
+    }
+  )
+
+  ipcMain.handle(
+    'sftp:download',
+    async (
+      event,
+      sessionId: string,
+      remotePath: string,
+      fileName: string
+    ): Promise<{ savedPath?: string; canceled: boolean }> => {
+      const sender = event.sender
+      const win = BrowserWindow.fromWebContents(sender) || mainWindow
+      const res = await dialog.showSaveDialog(win!, {
+        title: '保存下载的文件',
+        defaultPath: fileName
+      })
+      if (res.canceled || !res.filePath) {
+        return { canceled: true }
+      }
+      await sshManager.sftpDownload(sessionId, remotePath, res.filePath, (transferred, total) => {
+        if (!sender.isDestroyed()) {
+          sender.send('sftp:progress', {
+            sessionId,
+            direction: 'download',
+            fileName,
+            transferred,
+            total,
+            percent: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 100
+          })
+        }
+      })
+      return { savedPath: res.filePath, canceled: false }
+    }
+  )
+
+  ipcMain.handle('sftp:mkdir', (_e, sessionId: string, remotePath: string) => {
+    return sshManager.sftpMkdir(sessionId, remotePath)
+  })
+
+  ipcMain.handle('sftp:delete', (_e, sessionId: string, remotePath: string, isDir: boolean) => {
+    return sshManager.sftpDelete(sessionId, remotePath, isDir)
+  })
+
+  ipcMain.handle('sftp:rename', (_e, sessionId: string, oldPath: string, newPath: string) => {
+    return sshManager.sftpRename(sessionId, oldPath, newPath)
   })
 
   // Database

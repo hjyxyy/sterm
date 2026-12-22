@@ -222,7 +222,7 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
             onClick={onOpenAiSettings}
             className="w-full py-1.5 px-2.5 rounded-md bg-surface-950 border border-dashed border-surface-700 hover:border-accent-500 text-[11px] text-slate-400 hover:text-slate-200 text-left flex items-center justify-between transition-colors"
           >
-            <span>尚未配置模型，点击配置 API Key</span>
+            <span>尚未添加模型，点击添加</span>
             <Settings className="w-3.5 h-3.5 text-accent-400 shrink-0" />
           </button>
         ) : (

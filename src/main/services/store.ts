@@ -12,7 +12,7 @@ import type {
   VaultStatus,
   WorkspaceData
 } from '@shared/types'
-import { createDefaultAiProviders, mergeMissingBuiltinProviders } from '@shared/aiPresets'
+import { pruneUnconfiguredAutoPresets } from '@shared/aiPresets'
 import { VaultCrypto } from './crypto'
 
 function createDefaultWorkspace(): WorkspaceData {
@@ -107,7 +107,7 @@ function createDefaultWorkspace(): WorkspaceData {
         updatedAt: now
       }
     ],
-    aiProviders: createDefaultAiProviders()
+    aiProviders: []
   }
 }
 
@@ -252,11 +252,11 @@ export class WorkspaceStore {
       const raw = readFileSync(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as WorkspaceData
       const { data: decrypted, migratedFromLegacy } = decryptWorkspace(parsed, this.vault)
-      const merged = mergeMissingBuiltinProviders(decrypted.aiProviders || [])
-      if (merged.changed) {
-        decrypted.aiProviders = merged.providers
+      const pruned = pruneUnconfiguredAutoPresets(decrypted.aiProviders || [])
+      if (pruned.changed) {
+        decrypted.aiProviders = pruned.providers
       }
-      if (merged.changed || migratedFromLegacy) {
+      if (pruned.changed || migratedFromLegacy) {
         this.saveData(decrypted)
       }
       this.cache = decrypted

@@ -155,6 +155,10 @@ const api = {
     ): Promise<{ ok: boolean; providerName: string; model: string }> =>
       ipcRenderer.invoke('ai:chat', requestId, request),
     abort: (requestId: string): Promise<void> => ipcRenderer.invoke('ai:abort', requestId),
+    test: (
+      provider: Pick<AiProviderConfig, 'baseUrl' | 'apiKey' | 'model'>
+    ): Promise<{ ok: boolean; latencyMs: number; message: string; models?: string[] }> =>
+      ipcRenderer.invoke('ai:test', provider),
     onChunk: (cb: (payload: { requestId: string; delta: string }) => void): (() => void) => {
       const listener = (_e: unknown, payload: { requestId: string; delta: string }) => cb(payload)
       ipcRenderer.on('ai:chunk', listener)

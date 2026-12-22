@@ -364,6 +364,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle('ai:abort', (_e, requestId: string) => {
     aiService.abort(requestId)
   })
+
+  ipcMain.handle(
+    'ai:test',
+    (_e, provider: Pick<AiProviderConfig, 'baseUrl' | 'apiKey' | 'model'>) => {
+      return aiService.testProvider(provider)
+    }
+  )
 }
 
 app.whenReady().then(() => {

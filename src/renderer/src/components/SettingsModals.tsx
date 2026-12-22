@@ -1,10 +1,21 @@
 import React, { useState } from 'react'
-import { CheckCircle2, FileKey2, FolderOpen, KeyRound, Lock, Plus, Sparkles, Trash2, X } from 'lucide-react'
 import {
-  BUILTIN_AI_PRESETS,
-  isProviderConfigured,
-  type AiProviderPreset
-} from '@shared/aiPresets'
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  FileKey2,
+  FolderOpen,
+  KeyRound,
+  Link2,
+  Lock,
+  Pencil,
+  Plus,
+  Sparkles,
+  Trash2,
+  X,
+  XCircle
+} from 'lucide-react'
+import { AI_VENDOR_PRESETS, detectVendorPreset } from '@shared/aiPresets'
 import type { AiProviderConfig, SshAuthType, VaultMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
@@ -131,209 +142,440 @@ export const CredentialsModal: React.FC<{ onClose: () => void }> = ({ onClose })
 export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const { workspace, saveAiProviders } = useAppStore()
   const [providers, setProviders] = useState<AiProviderConfig[]>(workspace.aiProviders)
-  const [saving, setSaving] = useState(false)
+  const [editing, setEditing] = useState<{ open: boolean; target?: AiProviderConfig | null }>({
+    open: false
+  })
+  const [testingId, setTestingId] = useState<string | null>(null)
+  const [rowTestStatus, setRowTestStatus] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({})
 
-  const addProvider = () => {
-    setProviders((prev) => [
-      ...prev,
-      {
-        id: `ai-${Date.now()}`,
-        name: '新大模型 Provider',
-        baseUrl: 'http://127.0.0.1:11434/v1',
-        apiKey: '',
-        model: 'qwen2.5-coder:7b',
-        temperature: 0.2,
-        isDefault: prev.length === 0,
-        enabled: true
-      }
-    ])
+  // 子弹窗表单状态
+  const [vendorId, setVendorId] = useState<string>(AI_VENDOR_PRESETS[0].id)
+  const [baseUrl, setBaseUrl] = useState<string>(AI_VENDOR_PRESETS[0].baseUrl)
+  const [apiKey, setApiKey] = useState<string>('')
+  const [showKey, setShowKey] = useState<boolean>(false)
+  const [model, setModel] = useState<string>(AI_VENDOR_PRESETS[0].models[0] || '')
+  const [displayName, setDisplayName] = useState<string>('')
+  const [remoteModels, setRemoteModels] = useState<string[]>([])
+  const [formTesting, setFormTesting] = useState<boolean>(false)
+  const [formTestResult, setFormTestResult] = useState<{ ok: boolean; message: string } | null>(
+    null
+  )
+  const [saving, setSaving] = useState<boolean>(false)
+
+  const currentVendor =
+    AI_VENDOR_PRESETS.find((v) => v.id === vendorId) || AI_VENDOR_PRESETS[0]
+
+  const modelChoices = Array.from(
+    new Set([...remoteModels, ...currentVendor.models, ...(model ? [model] : [])])
+  )
+
+  const openAddForm = () => {
+    const first = AI_VENDOR_PRESETS[0]
+    setVendorId(first.id)
+    setBaseUrl(first.baseUrl)
+    setApiKey('')
+    setShowKey(false)
+    setModel(first.models[0] || '')
+    setDisplayName('')
+    setRemoteModels([])
+    setFormTestResult(null)
+    setEditing({ open: true, target: null })
   }
 
-  const addFromPreset = (preset: AiProviderPreset) => {
-    setProviders((prev) => [
-      ...prev,
-      {
-        id: `preset-${preset.key}-${Date.now()}`,
-        name: preset.name,
-        baseUrl: preset.baseUrl,
-        apiKey: preset.apiKeyPlaceholder || '',
-        model: preset.model,
-        temperature: preset.temperature ?? 0.2,
-        isDefault: prev.length === 0,
-        enabled: true
-      }
-    ])
+  const openEditForm = (item: AiProviderConfig) => {
+    const vendor = detectVendorPreset(item.baseUrl)
+    setVendorId(vendor.id)
+    setBaseUrl(item.baseUrl)
+    setApiKey(item.apiKey || '')
+    setShowKey(false)
+    setModel(item.model)
+    setDisplayName(item.name)
+    setRemoteModels([])
+    setFormTestResult(null)
+    setEditing({ open: true, target: item })
   }
 
-  const updateProvider = (id: string, patch: Partial<AiProviderConfig>) => {
-    setProviders((prev) =>
-      prev.map((p) => {
-        if (patch.isDefault) {
-          return p.id === id ? { ...p, ...patch, isDefault: true } : { ...p, isDefault: false }
-        }
-        return p.id === id ? { ...p, ...patch } : p
+  const handleVendorChange = (nextVendorId: string) => {
+    setVendorId(nextVendorId)
+    const v = AI_VENDOR_PRESETS.find((item) => item.id === nextVendorId)
+    if (v) {
+      if (!v.isCustom) {
+        setBaseUrl(v.baseUrl)
+        setModel(v.models[0] || '')
+      } else {
+        setBaseUrl('')
+        setModel('')
+      }
+      setRemoteModels([])
+      setFormTestResult(null)
+    }
+  }
+
+  const handleFormTest = async () => {
+    setFormTesting(true)
+    setFormTestResult(null)
+    try {
+      const res = await window.sterm.ai.test({ baseUrl, apiKey, model })
+      setFormTestResult({ ok: res.ok, message: `${res.message} (${res.latencyMs} ms)` })
+      if (res.models && res.models.length > 0) {
+        setRemoteModels(res.models)
+        if (!model.trim()) setModel(res.models[0])
+      }
+    } catch (err) {
+      setFormTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err)
       })
-    )
+    } finally {
+      setFormTesting(false)
+    }
   }
 
-  const removeProvider = (id: string) => {
-    setProviders((prev) => prev.filter((p) => p.id !== id))
-  }
-
-  const handleSave = async () => {
+  const handleSaveForm = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!baseUrl.trim() || !model.trim()) return
     setSaving(true)
     try {
-      await saveAiProviders(providers)
-      onClose()
+      const finalName = displayName.trim() || model.trim()
+      let nextList: AiProviderConfig[]
+      if (editing.target) {
+        nextList = providers.map((p) =>
+          p.id === editing.target!.id
+            ? {
+                ...p,
+                name: finalName,
+                baseUrl: baseUrl.trim(),
+                apiKey: apiKey.trim(),
+                model: model.trim(),
+                enabled: true
+              }
+            : p
+        )
+      } else {
+        const created: AiProviderConfig = {
+          id: `ai-${Date.now()}`,
+          name: finalName,
+          baseUrl: baseUrl.trim(),
+          apiKey: apiKey.trim(),
+          model: model.trim(),
+          temperature: 0.2,
+          isDefault: providers.length === 0,
+          enabled: true
+        }
+        nextList = [...providers, created]
+      }
+      setProviders(nextList)
+      await saveAiProviders(nextList)
+      setEditing({ open: false })
     } finally {
       setSaving(false)
     }
   }
 
+  const handleDeleteRow = async (item: AiProviderConfig) => {
+    if (!confirm(`确定删除模型「${item.name}」吗？`)) return
+    const nextList = providers.filter((p) => p.id !== item.id)
+    if (nextList.length > 0 && !nextList.some((p) => p.isDefault)) {
+      nextList[0] = { ...nextList[0], isDefault: true }
+    }
+    setProviders(nextList)
+    await saveAiProviders(nextList)
+  }
+
+  const handleSetDefault = async (id: string) => {
+    const nextList = providers.map((p) => ({ ...p, isDefault: p.id === id }))
+    setProviders(nextList)
+    await saveAiProviders(nextList)
+  }
+
+  const handleTestRow = async (item: AiProviderConfig) => {
+    setTestingId(item.id)
+    try {
+      const res = await window.sterm.ai.test({
+        baseUrl: item.baseUrl,
+        apiKey: item.apiKey,
+        model: item.model
+      })
+      setRowTestStatus((prev) => ({
+        ...prev,
+        [item.id]: { ok: res.ok, message: `${res.message} (${res.latencyMs} ms)` }
+      }))
+    } catch (err) {
+      setRowTestStatus((prev) => ({
+        ...prev,
+        [item.id]: { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }))
+    } finally {
+      setTestingId(null)
+    }
+  }
+
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl bg-surface-900 border border-surface-700 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-        <div className="px-4 py-3 border-b border-surface-800 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Sparkles className="w-4 h-4 text-accent-400" />
-            <span>大模型接入配置（OpenAI 兼容接口）</span>
-          </div>
-          <button onClick={onClose} className="p-1 rounded hover:bg-surface-800 text-slate-400">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="p-4 overflow-y-auto space-y-3 text-xs">
-          <div className="p-2.5 rounded-lg bg-surface-950/80 border border-surface-800 space-y-2">
-            <div className="text-[11px] font-medium text-slate-300">
-              一键添加通用大模型预设（已自动填好官方兼容 Base URL 与模型名）：
+      {!editing.open ? (
+        /* 模型列表页（参考 WorkBuddy 自定义模型列表） */
+        <div className="w-full max-w-xl bg-surface-900 border border-surface-700 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+          <div className="px-5 py-4 border-b border-surface-800 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-100">自定义模型</div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                模型添加后会自动加密写入本地配置文件，仅已添加的模型会在 AI 助手中展示。
+              </div>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {BUILTIN_AI_PRESETS.map((preset) => (
-                <button
-                  key={preset.key}
-                  type="button"
-                  onClick={() => addFromPreset(preset)}
-                  className="px-2 py-1 rounded-md bg-surface-800 hover:bg-accent-600/30 border border-surface-700 hover:border-accent-500/50 text-[11px] text-slate-200 transition-colors"
-                >
-                  + {preset.name}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {providers.map((p) => {
-            const active = isProviderConfigured(p)
-            return (
-              <div
-                key={p.id}
-                className={`p-3 rounded-lg bg-surface-950 border space-y-2.5 ${
-                  active ? 'border-emerald-500/40' : 'border-surface-800 opacity-85'
-                }`}
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={openAddForm}
+                className="px-3 py-1.5 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs font-medium text-slate-100 flex items-center gap-1"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <input
-                    value={p.name}
-                    onChange={(e) => updateProvider(p.id, { name: e.target.value })}
-                    className="flex-1 bg-surface-900 border border-surface-700 rounded px-2 py-1 text-slate-100 font-medium"
-                  />
-                  <label
-                    className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer shrink-0"
-                    title="勾选并在下方填好 API Key（本地模型直接勾选）后将在 AI 助手下拉框显示"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={p.enabled !== false && (active || p.enabled === true)}
-                      onChange={(e) => updateProvider(p.id, { enabled: e.target.checked })}
-                    />
-                    启用
-                  </label>
-                  <label className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer shrink-0">
-                    <input
-                      type="radio"
-                      name="default-ai"
-                      checked={Boolean(p.isDefault)}
-                      onChange={() => updateProvider(p.id, { isDefault: true })}
-                    />
-                    默认
-                  </label>
-                  <button
-                    onClick={() => removeProvider(p.id)}
-                    className="p-1 rounded hover:bg-red-500/20 text-red-400"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[10px] text-slate-400 mb-0.5">
-                      Base URL (支持 Ollama / vLLM / DeepSeek / OpenAI)
-                    </label>
-                    <input
-                      value={p.baseUrl}
-                      onChange={(e) => updateProvider(p.id, { baseUrl: e.target.value })}
-                      className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] text-slate-400 mb-0.5">模型名称 (Model)</label>
-                    <input
-                      value={p.model}
-                      onChange={(e) => updateProvider(p.id, { model: e.target.value })}
-                      className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="flex items-center justify-between text-[10px] text-slate-400 mb-0.5">
-                    <span>API Key（填写后自动在 AI 助手中启用展示，本地模型可留空并勾选「启用」）</span>
-                    {active ? (
-                      <span className="text-emerald-400">已启用</span>
-                    ) : (
-                      <span className="text-slate-500">未配置（不在下拉框展示）</span>
-                    )}
-                  </label>
-                  <input
-                    type="password"
-                    value={p.apiKey}
-                    onChange={(e) =>
-                      updateProvider(p.id, {
-                        apiKey: e.target.value,
-                        enabled: e.target.value.trim() ? true : p.enabled
-                      })
-                    }
-                    className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 font-mono text-slate-100"
-                  />
+                <Plus className="w-3.5 h-3.5" />
+                <span>添加模型</span>
+              </button>
+              <button
+                onClick={onClose}
+                className="p-1.5 rounded-lg hover:bg-surface-800 text-slate-400 hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 overflow-y-auto divide-y divide-surface-800/80 text-xs">
+            {providers.length === 0 ? (
+              <div className="py-12 text-center space-y-2">
+                <Sparkles className="w-6 h-6 text-slate-600 mx-auto" />
+                <div className="text-slate-400">暂无自定义模型</div>
+                <div className="text-[11px] text-slate-500">
+                  点击右上角「添加模型」选择 DeepSeek / Gemini / 通义千问 / OpenAI 或本地 Ollama
                 </div>
               </div>
-            )
-          })}
+            ) : (
+              providers.map((p) => {
+                const vendor = detectVendorPreset(p.baseUrl)
+                const testRes = rowTestStatus[p.id]
+                return (
+                  <div key={p.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div
+                        onClick={() => void handleSetDefault(p.id)}
+                        className="flex items-center gap-2 min-w-0 cursor-pointer group"
+                        title="点击设为默认模型"
+                      >
+                        <Sparkles
+                          className={`w-4 h-4 shrink-0 ${
+                            p.isDefault ? 'text-accent-400' : 'text-slate-500 group-hover:text-slate-300'
+                          }`}
+                        />
+                        <span className="font-medium text-slate-100 truncate">{p.name}</span>
+                        <span className="text-[11px] text-slate-500 shrink-0">
+                          {vendor.isCustom ? '自定义' : vendor.label}
+                        </span>
+                        {p.isDefault && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] shrink-0">
+                            默认
+                          </span>
+                        )}
+                      </div>
 
-          <button
-            onClick={addProvider}
-            className="w-full py-2 rounded-lg border border-dashed border-surface-700 hover:border-accent-500 text-slate-300 hover:text-white flex items-center justify-center gap-1"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>新增模型 Provider</span>
-          </button>
-        </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={() => openEditForm(p)}
+                          className="p-1.5 rounded-md hover:bg-surface-800 text-slate-400 hover:text-slate-100"
+                          title="编辑模型"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          disabled={testingId === p.id}
+                          onClick={() => void handleTestRow(p)}
+                          className="p-1.5 rounded-md hover:bg-surface-800 text-slate-400 hover:text-blue-400 disabled:opacity-50"
+                          title="测试连接"
+                        >
+                          <Link2
+                            className={`w-3.5 h-3.5 ${testingId === p.id ? 'animate-spin text-blue-400' : ''}`}
+                          />
+                        </button>
+                        <button
+                          onClick={() => void handleDeleteRow(p)}
+                          className="p-1.5 rounded-md hover:bg-red-500/15 text-slate-400 hover:text-red-400"
+                          title="删除模型"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
 
-        <div className="px-4 py-3 border-t border-surface-800 flex items-center justify-end gap-2">
-          <button
-            onClick={onClose}
-            className="px-3 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-xs text-slate-300"
-          >
-            取消
-          </button>
-          <button
-            disabled={saving}
-            onClick={() => void handleSave()}
-            className="px-4 py-1.5 rounded-md bg-accent-600 hover:bg-accent-500 text-xs font-medium text-white disabled:opacity-50"
-          >
-            {saving ? '保存中...' : '保存配置'}
-          </button>
+                    {testRes && (
+                      <div
+                        className={`ml-6 px-2 py-1 rounded text-[11px] flex items-center gap-1.5 ${
+                          testRes.ok
+                            ? 'bg-emerald-500/10 text-emerald-300'
+                            : 'bg-red-500/10 text-red-300'
+                        }`}
+                      >
+                        {testRes.ok ? (
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <XCircle className="w-3 h-3 shrink-0" />
+                        )}
+                        <span className="truncate">{testRes.message}</span>
+                      </div>
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </div>
         </div>
-      </div>
+      ) : (
+        /* 添加 / 编辑模型弹窗 */
+        <form
+          onSubmit={(e) => void handleSaveForm(e)}
+          className="w-full max-w-lg bg-surface-900 border border-surface-700 rounded-xl shadow-2xl overflow-hidden text-xs"
+        >
+          <div className="px-5 py-3.5 border-b border-surface-800 flex items-center justify-between">
+            <span className="text-sm font-semibold text-slate-100">
+              {editing.target ? '编辑模型' : '添加模型'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setEditing({ open: false })}
+              className="p-1 rounded hover:bg-surface-800 text-slate-400 hover:text-slate-200"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="p-5 space-y-4">
+            <div>
+              <label className="block text-slate-300 mb-1.5">
+                供应商（仅支持 OpenAI 兼容协议 API）
+              </label>
+              <select
+                value={vendorId}
+                onChange={(e) => handleVendorChange(e.target.value)}
+                className="w-full bg-surface-950 border border-surface-700 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-accent-500"
+              >
+                {AI_VENDOR_PRESETS.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {currentVendor.isCustom && (
+              <div>
+                <label className="block text-slate-300 mb-1.5">API Base URL *</label>
+                <input
+                  required
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  placeholder="https://your-endpoint/v1"
+                  className="w-full bg-surface-950 border border-surface-700 rounded-lg px-3 py-2 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-slate-300 mb-1.5">API Key</label>
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <input
+                    type={showKey ? 'text' : 'password'}
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder={
+                      currentVendor.requiresApiKey
+                        ? '输入你的 API Key'
+                        : '本地/免鉴权接口可留空'
+                    }
+                    className="w-full bg-surface-950 border border-surface-700 rounded-lg pl-3 pr-9 py-2 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowKey((v) => !v)}
+                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200"
+                    title={showKey ? '隐藏' : '显示'}
+                  >
+                    {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={formTesting || !baseUrl.trim()}
+                  onClick={() => void handleFormTest()}
+                  className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-slate-100 shrink-0 disabled:opacity-50"
+                >
+                  {formTesting ? '测试中...' : '测试连接'}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-slate-300 mb-1.5">模型名称 *</label>
+              <input
+                required
+                list="sterm-ai-model-choices"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="选择或输入模型 ID（如 deepseek-chat / gemini-2.5-flash）"
+                className="w-full bg-surface-950 border border-surface-700 rounded-lg px-3 py-2 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
+              />
+              <datalist id="sterm-ai-model-choices">
+                {modelChoices.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </div>
+
+            <div>
+              <label className="block text-slate-300 mb-1.5">显示名称（可选）</label>
+              <input
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder={model || '留空则默认使用模型名称'}
+                className="w-full bg-surface-950 border border-surface-700 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-accent-500"
+              />
+            </div>
+
+            {formTestResult && (
+              <div
+                className={`p-2.5 rounded-lg flex items-center gap-2 text-xs ${
+                  formTestResult.ok
+                    ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-300'
+                    : 'bg-red-500/15 border border-red-500/30 text-red-300'
+                }`}
+              >
+                {formTestResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <XCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{formTestResult.message}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="px-5 py-3.5 border-t border-surface-800 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditing({ open: false })}
+              className="px-4 py-1.5 rounded-lg bg-surface-800 hover:bg-surface-700 text-slate-300"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={saving || !baseUrl.trim() || !model.trim()}
+              className="px-4 py-1.5 rounded-lg bg-accent-600 hover:bg-accent-500 text-white font-medium disabled:opacity-50"
+            >
+              {saving ? '保存中...' : '保存'}
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   )
 }

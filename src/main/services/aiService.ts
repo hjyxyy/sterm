@@ -143,4 +143,99 @@ export class AiService {
       this.controllers.delete(requestId)
     }
   }
+
+  async testProvider(
+    provider: Pick<AiProviderConfig, 'baseUrl' | 'apiKey' | 'model'>
+  ): Promise<{ ok: boolean; latencyMs: number; message: string; models?: string[] }> {
+    const start = Date.now()
+    const baseUrl = provider.baseUrl.trim().replace(/\/+$/, '')
+    if (!baseUrl) {
+      return { ok: false, latencyMs: 0, message: '请先填写 API Base URL' }
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(provider.apiKey?.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {})
+    }
+
+    // 1. 优先尝试 GET /models（既验证鉴权又可拉取可用模型列表）
+    try {
+      const modelsUrl = baseUrl.endsWith('/chat/completions')
+        ? baseUrl.replace(/\/chat\/completions$/, '/models')
+        : `${baseUrl}/models`
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 12000)
+      const res = await fetch(modelsUrl, { method: 'GET', headers, signal: ctrl.signal })
+      clearTimeout(timer)
+
+      if (res.ok) {
+        const json = (await res.json()) as { data?: Array<{ id?: string }> }
+        const models = Array.isArray(json.data)
+          ? json.data
+              .map((m) => m.id)
+              .filter((id): id is string => Boolean(id))
+              .slice(0, 60)
+          : []
+        return {
+          ok: true,
+          latencyMs: Date.now() - start,
+          message:
+            models.length > 0
+              ? `连接成功，获取到 ${models.length} 个可用模型`
+              : '连接成功（接口鉴权通过）',
+          models
+        }
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        return {
+          ok: false,
+          latencyMs: Date.now() - start,
+          message: `鉴权失败 (HTTP ${res.status})，请检查 API Key`
+        }
+      }
+    } catch {
+      // fallback to chat/completions probe
+    }
+
+    // 2. Fallback：发送最小化 chat/completions 探测
+    try {
+      const chatUrl = baseUrl.endsWith('/chat/completions')
+        ? baseUrl
+        : `${baseUrl}/chat/completions`
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 15000)
+      const res = await fetch(chatUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: provider.model || 'gpt-4o-mini',
+          messages: [{ role: 'user', content: 'hi' }],
+          max_tokens: 1,
+          stream: false
+        }),
+        signal: ctrl.signal
+      })
+      clearTimeout(timer)
+      if (!res.ok) {
+        const txt = await res.text()
+        return {
+          ok: false,
+          latencyMs: Date.now() - start,
+          message: `连接失败 (HTTP ${res.status}): ${txt.slice(0, 160)}`
+        }
+      }
+      return {
+        ok: true,
+        latencyMs: Date.now() - start,
+        message: '连接测试通过'
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        message: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
 }

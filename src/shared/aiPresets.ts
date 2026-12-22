@@ -1,146 +1,94 @@
 import type { AiProviderConfig } from './types'
 
-export interface AiProviderPreset {
-  key: string
-  name: string
+export interface AiVendorPreset {
+  id: string
+  label: string
   baseUrl: string
-  model: string
-  apiKeyPlaceholder?: string
-  temperature?: number
-  defaultInclude?: boolean
+  models: string[]
+  requiresApiKey: boolean
+  isCustom?: boolean
 }
 
-export const BUILTIN_AI_PRESETS: AiProviderPreset[] = [
+export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
   {
-    key: 'deepseek-chat',
-    name: 'DeepSeek (V3 / Chat)',
+    id: 'deepseek',
+    label: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
-    temperature: 0.2,
-    defaultInclude: true
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+    requiresApiKey: true
   },
   {
-    key: 'deepseek-r1',
-    name: 'DeepSeek (R1 推理)',
-    baseUrl: 'https://api.deepseek.com/v1',
-    model: 'deepseek-reasoner',
-    temperature: 0.2,
-    defaultInclude: true
-  },
-  {
-    key: 'gemini-flash',
-    name: 'Google Gemini (2.5 Flash)',
+    id: 'gemini',
+    label: 'Google Gemini (OpenAI 兼容)',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.5-flash',
-    temperature: 0.2,
-    defaultInclude: true
+    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    requiresApiKey: true
   },
   {
-    key: 'gemini-pro',
-    name: 'Google Gemini (2.5 Pro)',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.5-pro',
-    temperature: 0.2,
-    defaultInclude: false
-  },
-  {
-    key: 'qwen-plus',
-    name: '通义千问 (Qwen Plus)',
+    id: 'qwen',
+    label: '通义千问 (阿里云百炼)',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    model: 'qwen-plus',
-    temperature: 0.2,
-    defaultInclude: true
+    models: ['qwen-plus', 'qwen-max', 'qwen-coder-plus', 'qwen-turbo'],
+    requiresApiKey: true
   },
   {
-    key: 'openai-gpt4o',
-    name: 'OpenAI (GPT-4o mini)',
+    id: 'openai',
+    label: 'OpenAI',
     baseUrl: 'https://api.openai.com/v1',
-    model: 'gpt-4o-mini',
-    temperature: 0.2,
-    defaultInclude: true
+    models: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
+    requiresApiKey: true
   },
   {
-    key: 'zhipu-glm',
-    name: '智谱清言 (GLM-4)',
+    id: 'zhipu',
+    label: '智谱清言 (GLM)',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    model: 'glm-4-plus',
-    temperature: 0.2,
-    defaultInclude: false
+    models: ['glm-4-plus', 'glm-4-flash', 'glm-4-air'],
+    requiresApiKey: true
   },
   {
-    key: 'ollama-local',
-    name: '本地 Ollama (Qwen2.5 Coder)',
+    id: 'ollama',
+    label: '本地 Ollama',
     baseUrl: 'http://127.0.0.1:11434/v1',
-    model: 'qwen2.5-coder:7b',
-    apiKeyPlaceholder: 'ollama',
-    temperature: 0.2,
-    defaultInclude: true
+    models: ['qwen2.5-coder:7b', 'deepseek-r1:8b', 'llama3.1:8b'],
+    requiresApiKey: false
   },
   {
-    key: 'vllm-internal',
-    name: '内网 vLLM / OpenAI 兼容',
-    baseUrl: 'http://127.0.0.1:8000/v1',
-    model: 'Qwen2.5-Coder-32B-Instruct',
-    temperature: 0.2,
-    defaultInclude: false
+    id: 'custom',
+    label: '自定义 OpenAI 兼容接口（内网 vLLM / 中转站）',
+    baseUrl: '',
+    models: [],
+    requiresApiKey: false,
+    isCustom: true
   }
 ]
+
+export function detectVendorPreset(baseUrl: string): AiVendorPreset {
+  const clean = baseUrl.trim().replace(/\/+$/, '').toLowerCase()
+  const matched = AI_VENDOR_PRESETS.find(
+    (v) => !v.isCustom && v.baseUrl.replace(/\/+$/, '').toLowerCase() === clean
+  )
+  return matched || AI_VENDOR_PRESETS[AI_VENDOR_PRESETS.length - 1]
+}
 
 export function isProviderConfigured(p: AiProviderConfig): boolean {
   if (!p.baseUrl?.trim() || !p.model?.trim()) return false
   if (p.enabled === false) return false
-  const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(p.baseUrl.trim())
-  if (isLocal) {
-    // 本地模型仅当用户显式开启 (enabled === true) 才展示，避免默认未部署的 Ollama 占位
-    return p.enabled === true
-  }
-  // 云端模型必须填写了有效 API Key 才展示
-  return Boolean(p.apiKey && p.apiKey.trim().length > 0)
-}
-
-export function createDefaultAiProviders(): AiProviderConfig[] {
-  return BUILTIN_AI_PRESETS.filter((p) => p.defaultInclude).map((p, idx) => ({
-    id: `preset-${p.key}`,
-    name: p.name,
-    baseUrl: p.baseUrl,
-    apiKey: '',
-    model: p.model,
-    temperature: p.temperature ?? 0.2,
-    isDefault: idx === 0,
-    enabled: false
-  }))
+  return true
 }
 
 /**
- * 为老用户已有配置平滑补齐缺失的内置通用模型（按 baseUrl + model 去重，绝不覆盖已有项）
+ * 清理早期版本自动塞入但用户从未填过 Key 的空壳 preset-* 占位项
  */
-export function mergeMissingBuiltinProviders(existing: AiProviderConfig[]): {
+export function pruneUnconfiguredAutoPresets(existing: AiProviderConfig[]): {
   providers: AiProviderConfig[]
   changed: boolean
 } {
-  const result = [...existing]
-  const sig = new Set(
-    existing.map((p) => `${p.baseUrl.replace(/\/+$/, '').toLowerCase()}|${p.model.toLowerCase()}`)
-  )
-  let changed = false
-
-  for (const preset of BUILTIN_AI_PRESETS.filter((p) => p.defaultInclude)) {
-    const key = `${preset.baseUrl.replace(/\/+$/, '').toLowerCase()}|${preset.model.toLowerCase()}`
-    if (!sig.has(key)) {
-      sig.add(key)
-      result.push({
-        id: `preset-${preset.key}`,
-        name: preset.name,
-        baseUrl: preset.baseUrl,
-        apiKey: '',
-        model: preset.model,
-        temperature: preset.temperature ?? 0.2,
-        isDefault: result.length === 0,
-        enabled: false
-      })
-      changed = true
-    }
-  }
-
-  return { providers: result, changed }
+  const next = existing.filter((p) => {
+    const isAutoPreset = p.id.startsWith('preset-')
+    if (!isAutoPreset) return true
+    if (p.enabled === true) return true
+    if (p.apiKey && p.apiKey.trim().length > 0) return true
+    return false
+  })
+  return { providers: next, changed: next.length !== existing.length }
 }

@@ -254,7 +254,7 @@ export const GroupModal: React.FC<GroupModalProps> = ({
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-slate-300 mb-1">组共享密码（系统钥匙串加密存储）</label>
+                <label className="block text-slate-300 mb-1">组共享密码（AES-256 加密存储）</label>
                 <input
                   type="password"
                   value={password}

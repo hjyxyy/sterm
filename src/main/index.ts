@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { homedir } from 'os'
 import { basename, join, posix as posixPath } from 'path'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { resolveHostSshConfig } from '@shared/inheritance'
@@ -54,6 +55,24 @@ function createWindow(): void {
 }
 
 function registerIpcHandlers(): void {
+  // Vault Encryption Settings (Keyfile ~/.ssh/id_rsa.pub or Passphrase)
+  ipcMain.handle('vault:status', () => store.getVaultStatus())
+  ipcMain.handle('vault:unlock', (_e, passphrase: string) => store.unlockVault(passphrase))
+  ipcMain.handle('vault:useKeyFile', (_e, filePath: string) => store.setVaultKeyFile(filePath))
+  ipcMain.handle('vault:usePassphrase', (_e, passphrase: string) =>
+    store.setVaultPassphrase(passphrase)
+  )
+  ipcMain.handle('vault:pickKeyFile', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow
+    const res = await dialog.showOpenDialog(win!, {
+      title: '选择用于加密凭据的本地密钥文件（如 id_rsa.pub）',
+      defaultPath: join(homedir(), '.ssh'),
+      properties: ['openFile', 'showHiddenFiles']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    return res.filePaths[0]
+  })
+
   // Workspace CRUD
   ipcMain.handle('workspace:get', () => store.getData())
 

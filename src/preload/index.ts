@@ -12,11 +12,23 @@ import type {
   SftpEntry,
   SftpTransferProgress,
   SshHostItem,
+  VaultStatus,
   WorkspaceData
 } from '@shared/types'
 
 const api = {
   platform: process.platform,
+
+  vault: {
+    status: (): Promise<VaultStatus> => ipcRenderer.invoke('vault:status'),
+    unlock: (passphrase: string): Promise<VaultStatus> =>
+      ipcRenderer.invoke('vault:unlock', passphrase),
+    useKeyFile: (filePath: string): Promise<VaultStatus> =>
+      ipcRenderer.invoke('vault:useKeyFile', filePath),
+    usePassphrase: (passphrase: string): Promise<VaultStatus> =>
+      ipcRenderer.invoke('vault:usePassphrase', passphrase),
+    pickKeyFile: (): Promise<string | null> => ipcRenderer.invoke('vault:pickKeyFile')
+  },
 
   workspace: {
     get: (): Promise<WorkspaceData> => ipcRenderer.invoke('workspace:get'),

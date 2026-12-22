@@ -208,6 +208,18 @@ export interface SftpTransferProgress {
   percent: number
 }
 
+export type VaultMode = 'keyfile' | 'passphrase'
+
+export interface VaultStatus {
+  mode: VaultMode
+  unlocked: boolean
+  keyFilePath: string
+  keyFileExists: boolean
+  keyFingerprint?: string
+  defaultKeyFilePath: string
+  workspaceFilePath: string
+}
+
 export const DB_DEFAULT_PORTS: Record<DbEngine, number> = {
   mysql: 3306,
   postgres: 5432,

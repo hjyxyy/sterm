@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react'
 import {
   Database,
+  FileKey2,
   FolderPlus,
   KeyRound,
+  Lock,
   Plus,
   Shield,
   Sparkles,
@@ -18,11 +20,13 @@ import { AiDrawer } from './components/AiDrawer'
 import { GroupModal } from './components/GroupModal'
 import { HostModal } from './components/HostModal'
 import { DatabaseModal } from './components/DatabaseModal'
-import { AiSettingsModal, CredentialsModal } from './components/SettingsModals'
+import { AiSettingsModal, CredentialsModal, VaultSettingsModal } from './components/SettingsModals'
 
 export default function App() {
   const {
     loadWorkspace,
+    vaultStatus,
+    loading,
     tabs,
     activeTabId,
     setActiveTab,
@@ -51,12 +55,118 @@ export default function App() {
 
   const [credModalOpen, setCredModalOpen] = useState(false)
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false)
+  const [vaultModalOpen, setVaultModalOpen] = useState(false)
+  const [unlockPass, setUnlockPass] = useState('')
+  const [unlockError, setUnlockError] = useState<string | null>(null)
+  const [unlocking, setUnlocking] = useState(false)
 
   useEffect(() => {
     void loadWorkspace()
   }, [loadWorkspace])
 
+  const handleUnlockPassphrase = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!unlockPass) return
+    setUnlocking(true)
+    setUnlockError(null)
+    try {
+      await window.sterm.vault.unlock(unlockPass)
+      setUnlockPass('')
+      await loadWorkspace()
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setUnlocking(false)
+    }
+  }
+
+  const handlePickUnlockKeyFile = async () => {
+    const picked = await window.sterm.vault.pickKeyFile()
+    if (!picked) return
+    setUnlockError(null)
+    try {
+      await window.sterm.vault.useKeyFile(picked)
+      await loadWorkspace()
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const isMac = window.sterm?.platform === 'darwin'
+
+  if (!loading && vaultStatus && !vaultStatus.unlocked) {
+    return (
+      <div className="h-screen w-screen bg-surface-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="w-full max-w-md bg-surface-900 border border-surface-700 rounded-xl shadow-2xl p-6 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-lg bg-accent-600/20 border border-accent-500/30 flex items-center justify-center">
+              <Lock className="w-5 h-5 text-accent-400" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-slate-100">解锁 sterm 加密库</h1>
+              <p className="text-xs text-slate-400">
+                {vaultStatus.mode === 'passphrase'
+                  ? '请输入你设置的独立主密码以解密连接与凭据'
+                  : `未找到密钥文件：${vaultStatus.keyFilePath}`}
+              </p>
+            </div>
+          </div>
+
+          {vaultStatus.mode === 'passphrase' ? (
+            <form onSubmit={(e) => void handleUnlockPassphrase(e)} className="space-y-3">
+              <input
+                type="password"
+                autoFocus
+                value={unlockPass}
+                onChange={(e) => setUnlockPass(e.target.value)}
+                placeholder="输入独立主密码..."
+                className="w-full bg-surface-950 border border-surface-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-accent-500"
+              />
+              {unlockError && (
+                <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded px-2.5 py-1.5">
+                  {unlockError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={unlocking || !unlockPass}
+                className="w-full py-2 rounded-lg bg-accent-600 hover:bg-accent-500 text-sm font-medium text-white disabled:opacity-50"
+              >
+                {unlocking ? '解锁中...' : '解锁进入 sterm'}
+              </button>
+            </form>
+          ) : (
+            <div className="space-y-3 text-xs">
+              <p className="text-slate-400 leading-relaxed">
+                默认使用本地 <code className="text-slate-200">~/.ssh/id_rsa.pub</code> 作为加密密钥文件，当前路径下未检测到该文件。你可以选择其他密钥文件，或改用独立主密码。
+              </p>
+              {unlockError && (
+                <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded px-2.5 py-1.5">
+                  {unlockError}
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => void handlePickUnlockKeyFile()}
+                  className="flex-1 py-2 rounded-lg bg-accent-600 hover:bg-accent-500 text-white font-medium flex items-center justify-center gap-1.5"
+                >
+                  <FileKey2 className="w-4 h-4" />
+                  <span>选择密钥文件</span>
+                </button>
+                <button
+                  onClick={() => setVaultModalOpen(true)}
+                  className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 text-slate-200"
+                >
+                  改用主密码
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+        {vaultModalOpen && <VaultSettingsModal onClose={() => setVaultModalOpen(false)} />}
+      </div>
+    )
+  }
 
   return (
     <div className="h-screen w-screen flex flex-col bg-surface-950 text-slate-100 select-none">
@@ -109,6 +219,18 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0 titlebar-no-drag">
+          <button
+            onClick={() => setVaultModalOpen(true)}
+            className="px-2 py-1 rounded-md bg-surface-800 hover:bg-surface-700 text-xs text-slate-200 flex items-center gap-1"
+            title={
+              vaultStatus?.mode === 'passphrase'
+                ? '当前使用独立主密码加密（点击切换或修改）'
+                : `当前使用密钥文件加密：${vaultStatus?.keyFilePath || '~/.ssh/id_rsa.pub'}`
+            }
+          >
+            <Lock className="w-3.5 h-3.5 text-emerald-400" />
+            <span>{vaultStatus?.mode === 'passphrase' ? '主密码' : '密钥文件'}</span>
+          </button>
           <button
             onClick={() => setCredModalOpen(true)}
             className="px-2 py-1 rounded-md bg-surface-800 hover:bg-surface-700 text-xs text-slate-200 flex items-center gap-1"
@@ -227,6 +349,7 @@ export default function App() {
 
       {credModalOpen && <CredentialsModal onClose={() => setCredModalOpen(false)} />}
       {aiSettingsOpen && <AiSettingsModal onClose={() => setAiSettingsOpen(false)} />}
+      {vaultModalOpen && <VaultSettingsModal onClose={() => setVaultModalOpen(false)} />}
     </div>
   )
 }

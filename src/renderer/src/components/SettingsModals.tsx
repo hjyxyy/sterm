@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
-import { KeyRound, Plus, Sparkles, Trash2, X } from 'lucide-react'
+import { CheckCircle2, FileKey2, FolderOpen, KeyRound, Lock, Plus, Sparkles, Trash2, X } from 'lucide-react'
 import { BUILTIN_AI_PRESETS, type AiProviderPreset } from '@shared/aiPresets'
-import type { AiProviderConfig, SshAuthType } from '@shared/types'
+import type { AiProviderConfig, SshAuthType, VaultMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
 export const CredentialsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
@@ -97,7 +97,7 @@ export const CredentialsModal: React.FC<{ onClose: () => void }> = ({ onClose })
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="SSH 密码（将通过系统钥匙串加密）"
+                placeholder="SSH 密码（AES-256 加密存储）"
                 className="w-full bg-surface-900 border border-surface-700 rounded-md px-2.5 py-1.5 text-slate-100"
               />
             )}
@@ -120,6 +120,224 @@ export const CredentialsModal: React.FC<{ onClose: () => void }> = ({ onClose })
           </form>
         </div>
       </div>
+    </div>
+  )
+}
+
+export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const { vaultStatus, loadWorkspace } = useAppStore()
+  const [mode, setMode] = useState<VaultMode>(vaultStatus?.mode || 'keyfile')
+  const [keyFilePath, setKeyFilePath] = useState(
+    vaultStatus?.keyFilePath || vaultStatus?.defaultKeyFilePath || ''
+  )
+  const [passphrase, setPassphrase] = useState('')
+  const [confirmPassphrase, setConfirmPassphrase] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const handlePickFile = async () => {
+    const picked = await window.sterm.vault.pickKeyFile()
+    if (picked) setKeyFilePath(picked)
+  }
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    setNotice(null)
+    setSaving(true)
+    try {
+      if (mode === 'keyfile') {
+        if (!keyFilePath.trim()) {
+          throw new Error('请填写或选择本地密钥文件路径')
+        }
+        await window.sterm.vault.useKeyFile(keyFilePath.trim())
+        setNotice('已切换为密钥文件加密，所有凭据已自动重新加密落盘。')
+      } else {
+        if (passphrase.length < 4) {
+          throw new Error('独立主密码长度至少为 4 位')
+        }
+        if (passphrase !== confirmPassphrase) {
+          throw new Error('两次输入的主密码不一致')
+        }
+        await window.sterm.vault.usePassphrase(passphrase)
+        setPassphrase('')
+        setConfirmPassphrase('')
+        setNotice('已切换为独立主密码加密，所有凭据已自动重新加密落盘。')
+      }
+      await loadWorkspace()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+      <form
+        onSubmit={(e) => void handleSave(e)}
+        className="w-full max-w-lg bg-surface-900 border border-surface-700 rounded-xl shadow-2xl overflow-hidden text-xs"
+      >
+        <div className="px-4 py-3 border-b border-surface-800 flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <Lock className="w-4 h-4 text-emerald-400" />
+            <span>本地加密设置（AES-256-GCM · 独立跨平台）</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-surface-800 text-slate-400"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-4">
+          <div className="p-3 rounded-lg bg-surface-950 border border-surface-800 space-y-1 text-[11px] text-slate-400">
+            <div className="flex items-center justify-between">
+              <span>当前加密模式：</span>
+              <span className="text-emerald-300 font-medium">
+                {vaultStatus?.mode === 'passphrase' ? '独立主密码' : '本地密钥文件'}
+              </span>
+            </div>
+            {vaultStatus?.keyFingerprint && (
+              <div className="flex items-center justify-between">
+                <span>密钥指纹 (SHA-256)：</span>
+                <span className="font-mono text-slate-200">{vaultStatus.keyFingerprint}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <span className="shrink-0">数据文件：</span>
+              <span className="font-mono text-slate-300 truncate" title={vaultStatus?.workspaceFilePath}>
+                {vaultStatus?.workspaceFilePath}
+              </span>
+            </div>
+            <div className="pt-1 text-[10px] text-slate-500">
+              不依赖 macOS Keychain / Windows DPAPI；跨电脑迁移时只需保持同一份密钥文件或相同主密码，复制数据文件即可直接解密。
+            </div>
+          </div>
+
+          {/* 模式切换 */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setMode('keyfile')}
+              className={`p-2.5 rounded-lg border text-left transition-colors ${
+                mode === 'keyfile'
+                  ? 'bg-accent-600/15 border-accent-500 text-slate-100'
+                  : 'bg-surface-950 border-surface-800 text-slate-400 hover:border-surface-700'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-semibold mb-0.5">
+                <FileKey2 className="w-3.5 h-3.5 text-blue-400" />
+                <span>密钥文件（免输密码）</span>
+              </div>
+              <div className="text-[10px] text-slate-400">默认使用 ~/.ssh/id_rsa.pub</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMode('passphrase')}
+              className={`p-2.5 rounded-lg border text-left transition-colors ${
+                mode === 'passphrase'
+                  ? 'bg-accent-600/15 border-accent-500 text-slate-100'
+                  : 'bg-surface-950 border-surface-800 text-slate-400 hover:border-surface-700'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-semibold mb-0.5">
+                <Lock className="w-3.5 h-3.5 text-amber-400" />
+                <span>独立主密码</span>
+              </div>
+              <div className="text-[10px] text-slate-400">每次启动输入主密码解锁</div>
+            </button>
+          </div>
+
+          {mode === 'keyfile' ? (
+            <div className="space-y-2">
+              <label className="block text-slate-300">密钥文件路径</label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={keyFilePath}
+                  onChange={(e) => setKeyFilePath(e.target.value)}
+                  placeholder="~/.ssh/id_rsa.pub"
+                  className="flex-1 bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handlePickFile()}
+                  className="px-2.5 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-slate-200 flex items-center gap-1 shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>浏览</span>
+                </button>
+              </div>
+              {vaultStatus?.defaultKeyFilePath && keyFilePath !== vaultStatus.defaultKeyFilePath && (
+                <button
+                  type="button"
+                  onClick={() => setKeyFilePath(vaultStatus.defaultKeyFilePath)}
+                  className="text-[11px] text-accent-400 hover:underline"
+                >
+                  恢复默认：{vaultStatus.defaultKeyFilePath}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              <div>
+                <label className="block text-slate-300 mb-1">设置独立主密码（至少 4 位）</label>
+                <input
+                  type="password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder="输入独立主密码"
+                  className="w-full bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-300 mb-1">确认主密码</label>
+                <input
+                  type="password"
+                  value={confirmPassphrase}
+                  onChange={(e) => setConfirmPassphrase(e.target.value)}
+                  placeholder="再次输入独立主密码"
+                  className="w-full bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="p-2 rounded bg-red-500/15 border border-red-500/30 text-red-300">
+              {error}
+            </div>
+          )}
+
+          {notice && (
+            <div className="p-2 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="px-4 py-3 border-t border-surface-800 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-slate-300"
+          >
+            关闭
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-4 py-1.5 rounded-md bg-accent-600 hover:bg-accent-500 text-white font-medium disabled:opacity-50"
+          >
+            {saving ? '重新加密中...' : '应用并重新加密'}
+          </button>
+        </div>
+      </form>
     </div>
   )
 }
@@ -265,7 +483,7 @@ export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
               </div>
               <div>
                 <label className="block text-[10px] text-slate-400 mb-0.5">
-                  API Key（通过系统钥匙串加密保存，内网免鉴权可留空或填 ollama）
+                  API Key（AES-256 加密保存，内网免鉴权可留空或填 ollama）
                 </label>
                 <input
                   type="password"
@@ -302,6 +520,224 @@ export const AiSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
           </button>
         </div>
       </div>
+    </div>
+  )
+}
+
+export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const { vaultStatus, loadWorkspace } = useAppStore()
+  const [mode, setMode] = useState<VaultMode>(vaultStatus?.mode || 'keyfile')
+  const [keyFilePath, setKeyFilePath] = useState(
+    vaultStatus?.keyFilePath || vaultStatus?.defaultKeyFilePath || ''
+  )
+  const [passphrase, setPassphrase] = useState('')
+  const [confirmPassphrase, setConfirmPassphrase] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const handlePickFile = async () => {
+    const picked = await window.sterm.vault.pickKeyFile()
+    if (picked) setKeyFilePath(picked)
+  }
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    setNotice(null)
+    setSaving(true)
+    try {
+      if (mode === 'keyfile') {
+        if (!keyFilePath.trim()) {
+          throw new Error('请填写或选择本地密钥文件路径')
+        }
+        await window.sterm.vault.useKeyFile(keyFilePath.trim())
+        setNotice('已切换为密钥文件加密，所有凭据已自动重新加密落盘。')
+      } else {
+        if (passphrase.length < 4) {
+          throw new Error('独立主密码长度至少为 4 位')
+        }
+        if (passphrase !== confirmPassphrase) {
+          throw new Error('两次输入的主密码不一致')
+        }
+        await window.sterm.vault.usePassphrase(passphrase)
+        setPassphrase('')
+        setConfirmPassphrase('')
+        setNotice('已切换为独立主密码加密，所有凭据已自动重新加密落盘。')
+      }
+      await loadWorkspace()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+      <form
+        onSubmit={(e) => void handleSave(e)}
+        className="w-full max-w-lg bg-surface-900 border border-surface-700 rounded-xl shadow-2xl overflow-hidden text-xs"
+      >
+        <div className="px-4 py-3 border-b border-surface-800 flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <Lock className="w-4 h-4 text-emerald-400" />
+            <span>本地加密设置（AES-256-GCM · 独立跨平台）</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-surface-800 text-slate-400"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-4">
+          <div className="p-3 rounded-lg bg-surface-950 border border-surface-800 space-y-1 text-[11px] text-slate-400">
+            <div className="flex items-center justify-between">
+              <span>当前加密模式：</span>
+              <span className="text-emerald-300 font-medium">
+                {vaultStatus?.mode === 'passphrase' ? '独立主密码' : '本地密钥文件'}
+              </span>
+            </div>
+            {vaultStatus?.keyFingerprint && (
+              <div className="flex items-center justify-between">
+                <span>密钥指纹 (SHA-256)：</span>
+                <span className="font-mono text-slate-200">{vaultStatus.keyFingerprint}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <span className="shrink-0">数据文件：</span>
+              <span className="font-mono text-slate-300 truncate" title={vaultStatus?.workspaceFilePath}>
+                {vaultStatus?.workspaceFilePath}
+              </span>
+            </div>
+            <div className="pt-1 text-[10px] text-slate-500">
+              不依赖 macOS Keychain / Windows DPAPI；跨电脑迁移时只需保持同一份密钥文件或相同主密码，复制数据文件即可直接解密。
+            </div>
+          </div>
+
+          {/* 模式切换 */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setMode('keyfile')}
+              className={`p-2.5 rounded-lg border text-left transition-colors ${
+                mode === 'keyfile'
+                  ? 'bg-accent-600/15 border-accent-500 text-slate-100'
+                  : 'bg-surface-950 border-surface-800 text-slate-400 hover:border-surface-700'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-semibold mb-0.5">
+                <FileKey2 className="w-3.5 h-3.5 text-blue-400" />
+                <span>密钥文件（免输密码）</span>
+              </div>
+              <div className="text-[10px] text-slate-400">默认使用 ~/.ssh/id_rsa.pub</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMode('passphrase')}
+              className={`p-2.5 rounded-lg border text-left transition-colors ${
+                mode === 'passphrase'
+                  ? 'bg-accent-600/15 border-accent-500 text-slate-100'
+                  : 'bg-surface-950 border-surface-800 text-slate-400 hover:border-surface-700'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-semibold mb-0.5">
+                <Lock className="w-3.5 h-3.5 text-amber-400" />
+                <span>独立主密码</span>
+              </div>
+              <div className="text-[10px] text-slate-400">每次启动输入主密码解锁</div>
+            </button>
+          </div>
+
+          {mode === 'keyfile' ? (
+            <div className="space-y-2">
+              <label className="block text-slate-300">密钥文件路径</label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={keyFilePath}
+                  onChange={(e) => setKeyFilePath(e.target.value)}
+                  placeholder="~/.ssh/id_rsa.pub"
+                  className="flex-1 bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handlePickFile()}
+                  className="px-2.5 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-slate-200 flex items-center gap-1 shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>浏览</span>
+                </button>
+              </div>
+              {vaultStatus?.defaultKeyFilePath && keyFilePath !== vaultStatus.defaultKeyFilePath && (
+                <button
+                  type="button"
+                  onClick={() => setKeyFilePath(vaultStatus.defaultKeyFilePath)}
+                  className="text-[11px] text-accent-400 hover:underline"
+                >
+                  恢复默认：{vaultStatus.defaultKeyFilePath}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              <div>
+                <label className="block text-slate-300 mb-1">设置独立主密码（至少 4 位）</label>
+                <input
+                  type="password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder="输入独立主密码"
+                  className="w-full bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-300 mb-1">确认主密码</label>
+                <input
+                  type="password"
+                  value={confirmPassphrase}
+                  onChange={(e) => setConfirmPassphrase(e.target.value)}
+                  placeholder="再次输入独立主密码"
+                  className="w-full bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="p-2 rounded bg-red-500/15 border border-red-500/30 text-red-300">
+              {error}
+            </div>
+          )}
+
+          {notice && (
+            <div className="p-2 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="px-4 py-3 border-t border-surface-800 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-slate-300"
+          >
+            关闭
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-4 py-1.5 rounded-md bg-accent-600 hover:bg-accent-500 text-white font-medium disabled:opacity-50"
+          >
+            {saving ? '重新加密中...' : '应用并重新加密'}
+          </button>
+        </div>
+      </form>
     </div>
   )
 }

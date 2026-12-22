@@ -9,10 +9,11 @@ import type {
   GroupItem,
   SshConfigPatch,
   SshHostItem,
+  VaultStatus,
   WorkspaceData
 } from '@shared/types'
 import { createDefaultAiProviders, mergeMissingBuiltinProviders } from '@shared/aiPresets'
-import { decryptSecret, encryptSecret } from './crypto'
+import { VaultCrypto } from './crypto'
 
 function createDefaultWorkspace(): WorkspaceData {
   const now = Date.now()
@@ -122,69 +123,121 @@ function transformPatchSecrets(
   }
 }
 
-function encryptWorkspace(data: WorkspaceData): WorkspaceData {
+function encryptWorkspace(data: WorkspaceData, vault: VaultCrypto): WorkspaceData {
+  const enc = (s?: string) => vault.encryptSecret(s)
   return {
     groups: data.groups.map((g) => ({
       ...g,
-      sshDefaults: transformPatchSecrets(g.sshDefaults || {}, encryptSecret)
+      sshDefaults: transformPatchSecrets(g.sshDefaults || {}, enc)
     })),
     credentials: data.credentials.map((c) => ({
       ...c,
-      password: encryptSecret(c.password),
-      privateKey: encryptSecret(c.privateKey),
-      passphrase: encryptSecret(c.passphrase)
+      password: enc(c.password),
+      privateKey: enc(c.privateKey),
+      passphrase: enc(c.passphrase)
     })),
     hosts: data.hosts.map((h) => ({
       ...h,
-      sshOverrides: transformPatchSecrets(h.sshOverrides || {}, encryptSecret)
+      sshOverrides: transformPatchSecrets(h.sshOverrides || {}, enc)
     })),
     databases: data.databases.map((d) => ({
       ...d,
-      password: encryptSecret(d.password)
+      password: enc(d.password)
     })),
     aiProviders: data.aiProviders.map((p) => ({
       ...p,
-      apiKey: encryptSecret(p.apiKey) || ''
+      apiKey: enc(p.apiKey) || ''
     }))
   }
 }
 
-function decryptWorkspace(data: WorkspaceData): WorkspaceData {
-  return {
+function decryptWorkspace(
+  data: WorkspaceData,
+  vault: VaultCrypto
+): { data: WorkspaceData; migratedFromLegacy: boolean } {
+  let migratedFromLegacy = false
+  const dec = (s?: string) => {
+    const res = vault.decryptSecret(s)
+    if (res.migratedFromLegacy) migratedFromLegacy = true
+    return res.value
+  }
+  const decrypted: WorkspaceData = {
     groups: (data.groups || []).map((g) => ({
       ...g,
-      sshDefaults: transformPatchSecrets(g.sshDefaults || {}, decryptSecret)
+      sshDefaults: transformPatchSecrets(g.sshDefaults || {}, dec)
     })),
     credentials: (data.credentials || []).map((c) => ({
       ...c,
-      password: decryptSecret(c.password),
-      privateKey: decryptSecret(c.privateKey),
-      passphrase: decryptSecret(c.passphrase)
+      password: dec(c.password),
+      privateKey: dec(c.privateKey),
+      passphrase: dec(c.passphrase)
     })),
     hosts: (data.hosts || []).map((h) => ({
       ...h,
-      sshOverrides: transformPatchSecrets(h.sshOverrides || {}, decryptSecret)
+      sshOverrides: transformPatchSecrets(h.sshOverrides || {}, dec)
     })),
     databases: (data.databases || []).map((d) => ({
       ...d,
-      password: decryptSecret(d.password)
+      password: dec(d.password)
     })),
     aiProviders: (data.aiProviders || []).map((p) => ({
       ...p,
-      apiKey: decryptSecret(p.apiKey) || ''
+      apiKey: dec(p.apiKey) || ''
     }))
   }
+  return { data: decrypted, migratedFromLegacy }
 }
 
 export class WorkspaceStore {
   private filePath: string
+  private vault: VaultCrypto
   private cache: WorkspaceData | null = null
 
-  constructor(customPath?: string) {
+  constructor(customPath?: string, customVaultPath?: string) {
     this.filePath = customPath || join(app.getPath('userData'), 'sterm-workspace.json')
+    const vaultPath = customVaultPath || join(dirname(this.filePath), 'sterm-vault.json')
+    this.vault = new VaultCrypto(vaultPath)
+  }
+
+  getVaultStatus(): VaultStatus {
+    return this.vault.getStatus(this.filePath)
+  }
+
+  unlockVault(passphrase: string): VaultStatus {
+    const ok = this.vault.unlockWithPassphrase(passphrase)
+    if (!ok) {
+      throw new Error('独立主密码错误，请重试')
+    }
+    this.cache = null
+    return this.getVaultStatus()
+  }
+
+  setVaultKeyFile(keyFilePath: string): VaultStatus {
+    const current = this.vault.isUnlocked() ? this.getData() : null
+    this.vault.configureKeyFile(keyFilePath)
+    if (current) {
+      this.saveData(current)
+    } else {
+      this.cache = null
+    }
+    return this.getVaultStatus()
+  }
+
+  setVaultPassphrase(passphrase: string): VaultStatus {
+    const current = this.vault.isUnlocked() ? this.getData() : null
+    this.vault.configurePassphrase(passphrase)
+    if (current) {
+      this.saveData(current)
+    } else {
+      this.cache = null
+    }
+    return this.getVaultStatus()
   }
 
   getData(): WorkspaceData {
+    if (!this.vault.isUnlocked()) {
+      throw new Error('VAULT_LOCKED')
+    }
     if (this.cache) return this.cache
     if (!existsSync(this.filePath)) {
       const initial = createDefaultWorkspace()
@@ -194,10 +247,12 @@ export class WorkspaceStore {
     try {
       const raw = readFileSync(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as WorkspaceData
-      const decrypted = decryptWorkspace(parsed)
+      const { data: decrypted, migratedFromLegacy } = decryptWorkspace(parsed, this.vault)
       const merged = mergeMissingBuiltinProviders(decrypted.aiProviders || [])
       if (merged.changed) {
         decrypted.aiProviders = merged.providers
+      }
+      if (merged.changed || migratedFromLegacy) {
         this.saveData(decrypted)
       }
       this.cache = decrypted
@@ -215,7 +270,7 @@ export class WorkspaceStore {
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true })
     }
-    const encrypted = encryptWorkspace(data)
+    const encrypted = encryptWorkspace(data, this.vault)
     const tmpPath = `${this.filePath}.tmp`
     writeFileSync(tmpPath, JSON.stringify(encrypted, null, 2), 'utf8')
     renameSync(tmpPath, this.filePath)

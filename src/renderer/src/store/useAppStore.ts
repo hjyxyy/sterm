@@ -6,6 +6,7 @@ import type {
   DbSchemaTree,
   GroupItem,
   SshHostItem,
+  VaultStatus,
   WorkspaceData
 } from '@shared/types'
 
@@ -32,12 +33,14 @@ export type OpenTab =
 
 interface AppState {
   workspace: WorkspaceData
+  vaultStatus: VaultStatus | null
   loading: boolean
   tabs: OpenTab[]
   activeTabId: string | null
   aiDrawerOpen: boolean
   activeProviderId: string | null
 
+  refreshVaultStatus: () => Promise<VaultStatus>
   loadWorkspace: () => Promise<void>
   upsertGroup: (input: Partial<GroupItem> & { name: string }) => Promise<GroupItem>
   deleteGroup: (groupId: string) => Promise<void>
@@ -70,14 +73,27 @@ const emptyWorkspace: WorkspaceData = {
 
 export const useAppStore = create<AppState>((set, get) => ({
   workspace: emptyWorkspace,
+  vaultStatus: null,
   loading: true,
   tabs: [],
   activeTabId: null,
   aiDrawerOpen: false,
   activeProviderId: null,
 
+  refreshVaultStatus: async () => {
+    const status = await window.sterm.vault.status()
+    set({ vaultStatus: status })
+    return status
+  },
+
   loadWorkspace: async () => {
     set({ loading: true })
+    const status = await window.sterm.vault.status()
+    set({ vaultStatus: status })
+    if (!status.unlocked) {
+      set({ loading: false })
+      return
+    }
     const data = await window.sterm.workspace.get()
     const defaultProvider =
       data.aiProviders.find((p) => p.isDefault) || data.aiProviders[0] || null

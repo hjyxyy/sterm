@@ -74,6 +74,8 @@ const api = {
     close: (sessionId: string): Promise<void> => ipcRenderer.invoke('ssh:close', sessionId),
     test: (hostId: string): Promise<{ ok: boolean; latencyMs: number; message: string }> =>
       ipcRenderer.invoke('ssh:test', hostId),
+    readHistory: (sessionId: string): Promise<string[]> =>
+      ipcRenderer.invoke('ssh:readHistory', sessionId),
     onData: (cb: (payload: { sessionId: string; data: string }) => void): (() => void) => {
       const listener = (_e: unknown, payload: { sessionId: string; data: string }) => cb(payload)
       ipcRenderer.on('ssh:data', listener)

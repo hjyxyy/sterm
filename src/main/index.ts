@@ -175,6 +175,10 @@ function registerIpcHandlers(): void {
     return sshManager.testConnection(hostId, store.getData())
   })
 
+  ipcMain.handle('ssh:readHistory', (_e, sessionId: string) => {
+    return sshManager.readRemoteShellHistory(sessionId)
+  })
+
   // SFTP (reuses active SSH session)
   ipcMain.handle('sftp:list', (_e, sessionId: string, dirPath?: string) => {
     return sshManager.sftpList(sessionId, dirPath)

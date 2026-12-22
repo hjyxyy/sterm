@@ -4,6 +4,72 @@ export interface CommandSuggestion {
   source: 'history' | 'builtin'
 }
 
+const GLOBAL_HISTORY_KEY = 'sterm:cmd-history:global'
+const MAX_HISTORY_ITEMS = 300
+const SENSITIVE_CMD_REGEX = /(password\s*=|passwd\b|mysql\s+.*-p\S+|export\s+\w*(KEY|TOKEN|SECRET|PASS)\w*=)/i
+
+export function isSafeHistoryCommand(cmd: string): boolean {
+  const c = cmd.trim()
+  if (c.length < 2 || c.length > 240) return false
+  if (SENSITIVE_CMD_REGEX.test(c)) return false
+  return true
+}
+
+export function loadPersistedHistory(hostId: string): string[] {
+  try {
+    const globalRaw = localStorage.getItem(GLOBAL_HISTORY_KEY)
+    const hostRaw = localStorage.getItem(`sterm:cmd-history:${hostId}`)
+    const globalList = globalRaw ? (JSON.parse(globalRaw) as string[]) : []
+    const hostList = hostRaw ? (JSON.parse(hostRaw) as string[]) : []
+    // hostList 放后面（权重更高，getCommandSuggestions 从尾部往前优先匹配）
+    return mergeCommandHistories(globalList, hostList)
+  } catch {
+    return []
+  }
+}
+
+export function appendPersistedHistory(hostId: string, command: string): void {
+  if (!isSafeHistoryCommand(command)) return
+  const cleaned = command.trim()
+  const writeList = (key: string) => {
+    try {
+      const raw = localStorage.getItem(key)
+      const prev = raw ? (JSON.parse(raw) as string[]) : []
+      const next = [...prev.filter((c) => c !== cleaned), cleaned].slice(-MAX_HISTORY_ITEMS)
+      localStorage.setItem(key, JSON.stringify(next))
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  writeList(GLOBAL_HISTORY_KEY)
+  writeList(`sterm:cmd-history:${hostId}`)
+}
+
+/**
+ * 合并多来源历史（越靠后优先级越高），自动去重并保留最近顺序
+ */
+export function mergeCommandHistories(...lists: string[][]): string[] {
+  const combined: string[] = []
+  for (const list of lists) {
+    for (const item of list) {
+      if (isSafeHistoryCommand(item)) {
+        combined.push(item.trim())
+      }
+    }
+  }
+  const seen = new Set<string>()
+  const deduped: string[] = []
+  for (let i = combined.length - 1; i >= 0; i--) {
+    const c = combined[i]
+    if (!seen.has(c)) {
+      seen.add(c)
+      deduped.push(c)
+      if (deduped.length >= MAX_HISTORY_ITEMS) break
+    }
+  }
+  return deduped.reverse()
+}
+
 const BUILTIN_COMMANDS: Array<{ command: string; description: string }> = [
   // 系统与进程
   { command: 'ls -lah', description: '详细列出目录内容（含隐藏文件与大小）' },
@@ -77,19 +143,19 @@ export function getCommandSuggestions(
   const results: CommandSuggestion[] = []
   const seen = new Set<string>()
 
-  // 1. 优先匹配历史命令（最近优先）
+  // 1. 优先：历史命令前缀匹配（最近优先）
   for (let i = history.length - 1; i >= 0; i--) {
     const cmd = history[i]
     const low = cmd.toLowerCase()
     if (low === q) continue
-    if ((low.startsWith(q) || low.includes(q)) && !seen.has(cmd)) {
+    if (low.startsWith(q) && !seen.has(cmd)) {
       seen.add(cmd)
       results.push({ command: cmd, description: '历史命令', source: 'history' })
       if (results.length >= limit) return results
     }
   }
 
-  // 2. 前缀匹配内置运维词库
+  // 2. 其次：内置运维词库前缀匹配
   for (const item of BUILTIN_COMMANDS) {
     if (item.command.toLowerCase().startsWith(q) && !seen.has(item.command)) {
       seen.add(item.command)
@@ -98,7 +164,19 @@ export function getCommandSuggestions(
     }
   }
 
-  // 3. 模糊包含匹配（命令或中文说明）
+  // 3. 再次：历史命令模糊包含匹配
+  for (let i = history.length - 1; i >= 0; i--) {
+    const cmd = history[i]
+    const low = cmd.toLowerCase()
+    if (low === q) continue
+    if (low.includes(q) && !seen.has(cmd)) {
+      seen.add(cmd)
+      results.push({ command: cmd, description: '历史命令', source: 'history' })
+      if (results.length >= limit) return results
+    }
+  }
+
+  // 4. 最后：内置运维词库模糊包含匹配（命令或中文说明）
   for (const item of BUILTIN_COMMANDS) {
     if (
       (item.command.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)) &&

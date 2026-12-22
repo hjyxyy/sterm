@@ -392,6 +392,69 @@ export class SshManager {
     })
   }
 
+  /**
+   * 静默通过 SFTP 读取远端 ~/.zsh_history 与 ~/.bash_history 最后若干条命令（不向 PTY 输出任何内容）
+   */
+  async readRemoteShellHistory(sessionId: string, maxLines = 300): Promise<string[]> {
+    try {
+      const sftp = await this.getSftp(sessionId)
+      const home = await new Promise<string>((resolve, reject) => {
+        sftp.realpath('.', (err, absPath) => {
+          if (err) return reject(err)
+          resolve(absPath || '/')
+        })
+      })
+
+      const readTail = (remotePath: string): Promise<string> =>
+        new Promise((resolve) => {
+          sftp.stat(remotePath, (statErr, stats) => {
+            if (statErr || !stats || stats.size <= 0) return resolve('')
+            const maxBytes = 64 * 1024
+            const start = Math.max(0, stats.size - maxBytes)
+            const stream = sftp.createReadStream(remotePath, { start })
+            const chunks: Buffer[] = []
+            stream.on('data', (c: Buffer) => chunks.push(c))
+            stream.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+            stream.on('error', () => resolve(''))
+          })
+        })
+
+      const [zshRaw, bashRaw] = await Promise.all([
+        readTail(posixPath.join(home, '.zsh_history')),
+        readTail(posixPath.join(home, '.bash_history'))
+      ])
+
+      const parsed: string[] = []
+      const pushLine = (line: string) => {
+        let cleaned = line.trim()
+        // 解析 zsh extended_history 格式：`: 1700000000:0;command`
+        const zshMatch = cleaned.match(/^:\s*\d+:\d+;(.*)$/)
+        if (zshMatch) cleaned = zshMatch[1].trim()
+        if (!cleaned || cleaned.length < 2 || cleaned.length > 200) return
+        if (cleaned.startsWith('#')) return
+        parsed.push(cleaned)
+      }
+
+      for (const l of bashRaw.split(/\r?\n/)) pushLine(l)
+      for (const l of zshRaw.split(/\r?\n/)) pushLine(l)
+
+      // 去重并保留最近顺序
+      const seen = new Set<string>()
+      const deduped: string[] = []
+      for (let i = parsed.length - 1; i >= 0; i--) {
+        const c = parsed[i]
+        if (!seen.has(c)) {
+          seen.add(c)
+          deduped.push(c)
+          if (deduped.length >= maxLines) break
+        }
+      }
+      return deduped.reverse()
+    } catch {
+      return []
+    }
+  }
+
   async testConnection(hostId: string, workspace: WorkspaceData): Promise<{ ok: boolean; latencyMs: number; message: string }> {
     const start = Date.now()
     try {

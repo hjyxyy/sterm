@@ -5,7 +5,13 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { FolderOpen, History, RefreshCw, Shield, Sparkles, Trash2 } from 'lucide-react'
 import { resolveHostSshConfig } from '@shared/inheritance'
 import { useAppStore, type OpenTab } from '../store/useAppStore'
-import { getCommandSuggestions, type CommandSuggestion } from '../utils/commandSuggestions'
+import {
+  appendPersistedHistory,
+  getCommandSuggestions,
+  loadPersistedHistory,
+  mergeCommandHistories,
+  type CommandSuggestion
+} from '../utils/commandSuggestions'
 import { extractOsc7Path, resolveCdTarget } from '../utils/cdTracker'
 import { SftpDrawer } from './SftpDrawer'
 
@@ -24,7 +30,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
 
   const [reconnectTick, setReconnectTick] = useState(0)
   const [currentLine, setCurrentLine] = useState('')
-  const [cmdHistory, setCmdHistory] = useState<string[]>([])
+  const [cmdHistory, setCmdHistory] = useState<string[]>(() => loadPersistedHistory(tab.hostId))
   const [hintsEnabled, setHintsEnabled] = useState(true)
   const [sftpOpen, setSftpOpen] = useState(false)
   const [ghostDismissed, setGhostDismissed] = useState(false)
@@ -230,7 +236,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
       if (data === '\r' || data === '\n') {
         const committed = inputBufferRef.current.trim()
         if (committed.length >= 2) {
-          setCmdHistory((prev) => [...prev.filter((c) => c !== committed), committed].slice(-100))
+          appendPersistedHistory(host.id, committed)
+          setCmdHistory((prev) => mergeCommandHistories(prev, [committed]))
         }
         const nextDir = resolveCdTarget(
           committed,
@@ -302,6 +309,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
             ? { ...prev, sessionId: res.sessionId, status: 'connected', errorMessage: undefined }
             : prev
         )
+        // 后台静默拉取远端 ~/.zsh_history 与 ~/.bash_history 合并进命令补全词库
+        void window.sterm.ssh
+          .readHistory(res.sessionId)
+          .then((remoteHist) => {
+            if (!disposed && remoteHist.length > 0) {
+              setCmdHistory((prev) => mergeCommandHistories(remoteHist, prev))
+            }
+          })
+          .catch(() => {})
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err)

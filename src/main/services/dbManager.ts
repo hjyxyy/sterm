@@ -536,7 +536,113 @@ export class DbManager {
       tunnel,
       execute: async (commandText: string) => {
         const start = Date.now()
-        const tokens = parseCommandTokens(commandText.trim())
+        const trimmed = commandText.trim()
+        if (!trimmed) {
+          return { columns: [], rows: [], executionTimeMs: 0, message: '空命令' }
+        }
+
+        // 内置智能查看指令：自动按 TYPE + TTL 识别 string / hash / list / set / zset / stream
+        if (trimmed.startsWith('__STERM_INSPECT__ ')) {
+          const key = trimmed.slice('__STERM_INSPECT__ '.length)
+          const [keyType, ttl] = await Promise.all([client.type(key), client.ttl(key)])
+          const ttlLabel = ttl === -1 ? '永不过期' : ttl === -2 ? '不存在' : `${ttl}s`
+
+          if (keyType === 'none') {
+            return {
+              columns: ['info'],
+              rows: [{ info: 'Key 不存在或已过期' }],
+              executionTimeMs: Date.now() - start,
+              message: 'Key 不存在'
+            }
+          }
+
+          if (keyType === 'string') {
+            const val = await client.get(key)
+            return {
+              columns: ['key', 'type', 'ttl', 'value'],
+              rows: [{ key, type: 'string', ttl: ttlLabel, value: val ?? '(nil)' }],
+              executionTimeMs: Date.now() - start,
+              message: `String · TTL: ${ttlLabel}`
+            }
+          }
+
+          if (keyType === 'hash') {
+            const obj = await client.hgetall(key)
+            const entries = Object.entries(obj)
+            return {
+              columns: ['field', 'value'],
+              rows: entries.map(([field, value]) => ({ field, value })),
+              executionTimeMs: Date.now() - start,
+              message: `Hash · ${entries.length} 个字段 · TTL: ${ttlLabel}`
+            }
+          }
+
+          if (keyType === 'list') {
+            const [total, items] = await Promise.all([client.llen(key), client.lrange(key, 0, 199)])
+            return {
+              columns: ['index', 'value'],
+              rows: items.map((value, index) => ({ index, value })),
+              executionTimeMs: Date.now() - start,
+              message: `List · 共 ${total} 项（展示前 ${items.length} 项）· TTL: ${ttlLabel}`
+            }
+          }
+
+          if (keyType === 'set') {
+            const members = await client.smembers(key)
+            return {
+              columns: ['index', 'member'],
+              rows: members.slice(0, 200).map((member, index) => ({ index, member })),
+              executionTimeMs: Date.now() - start,
+              message: `Set · 共 ${members.length} 项 · TTL: ${ttlLabel}`
+            }
+          }
+
+          if (keyType === 'zset') {
+            const [total, raw] = await Promise.all([
+              client.zcard(key),
+              client.zrange(key, 0, 199, 'WITHSCORES')
+            ])
+            const rows: Array<{ rank: number; member: string; score: string }> = []
+            for (let i = 0; i < raw.length; i += 2) {
+              rows.push({ rank: i / 2, member: raw[i], score: raw[i + 1] })
+            }
+            return {
+              columns: ['rank', 'member', 'score'],
+              rows,
+              executionTimeMs: Date.now() - start,
+              message: `ZSet · 共 ${total} 项（展示前 ${rows.length} 项）· TTL: ${ttlLabel}`
+            }
+          }
+
+          if (keyType === 'stream') {
+            const [total, rawEntries] = await Promise.all([
+              client.xlen(key),
+              client.xrange(key, '-', '+', 'COUNT', 200)
+            ])
+            const rows = (rawEntries as Array<[string, string[]]>).map(([id, kv]) => {
+              const payload: Record<string, string> = {}
+              for (let i = 0; i < kv.length; i += 2) {
+                payload[kv[i]] = kv[i + 1]
+              }
+              return { id, fields: JSON.stringify(payload) }
+            })
+            return {
+              columns: ['id', 'fields'],
+              rows,
+              executionTimeMs: Date.now() - start,
+              message: `Stream · 共 ${total} 条消息（展示前 ${rows.length} 条）· TTL: ${ttlLabel}`
+            }
+          }
+
+          return {
+            columns: ['key', 'type', 'ttl'],
+            rows: [{ key, type: keyType, ttl: ttlLabel }],
+            executionTimeMs: Date.now() - start,
+            message: `类型: ${keyType} · TTL: ${ttlLabel}`
+          }
+        }
+
+        const tokens = parseCommandTokens(trimmed)
         if (tokens.length === 0) {
           return { columns: [], rows: [], executionTimeMs: 0, message: '空命令' }
         }

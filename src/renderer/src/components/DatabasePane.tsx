@@ -56,7 +56,7 @@ function buildSelectSql(
   pageSize = 100,
   offset = 0
 ): string {
-  if (engine === 'redis') return `GET "${tableName}"`
+  if (engine === 'redis') return `__STERM_INSPECT__ ${tableName}`
   if (engine === 'oracle') {
     return `SELECT * FROM "${tableName}" OFFSET ${offset} ROWS FETCH NEXT ${pageSize} ROWS ONLY`
   }
@@ -138,6 +138,15 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
   const [insertDraft, setInsertDraft] = useState<Record<string, { value: string; isNull: boolean }>>(
     {}
   )
+  const [redisAddOpen, setRedisAddOpen] = useState(false)
+  const [redisDraft, setRedisDraft] = useState({
+    type: 'string' as 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream',
+    key: '',
+    field: '',
+    score: '0',
+    value: '',
+    ttl: ''
+  })
 
   const [contextMenu, setContextMenu] = useState<{
     x: number
@@ -514,6 +523,70 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setSavingEdits(false)
+    }
+  }
+
+  const handleRedisAddKey = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!conn || !redisDraft.key.trim()) return
+    setSavingEdits(true)
+    setError(null)
+    try {
+      const q = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+      const k = q(redisDraft.key.trim())
+      const v = q(redisDraft.value)
+      let cmd = ''
+      switch (redisDraft.type) {
+        case 'string':
+          cmd = `SET ${k} ${v}`
+          break
+        case 'hash':
+          cmd = `HSET ${k} ${q(redisDraft.field.trim() || 'field')} ${v}`
+          break
+        case 'list':
+          cmd = `RPUSH ${k} ${v}`
+          break
+        case 'set':
+          cmd = `SADD ${k} ${v}`
+          break
+        case 'zset':
+          cmd = `ZADD ${k} ${Number(redisDraft.score) || 0} ${v}`
+          break
+        case 'stream':
+          cmd = `XADD ${k} * ${q(redisDraft.field.trim() || 'message')} ${v}`
+          break
+      }
+      await window.sterm.db.execute(conn.id, cmd)
+      const ttlNum = Number(redisDraft.ttl)
+      if (redisDraft.ttl.trim() && Number.isFinite(ttlNum) && ttlNum > 0) {
+        await window.sterm.db.execute(conn.id, `EXPIRE ${k} ${Math.floor(ttlNum)}`)
+      }
+      const createdKey = redisDraft.key.trim()
+      setRedisAddOpen(false)
+      setRedisDraft({ type: 'string', key: '', field: '', score: '0', value: '', ttl: '' })
+      await loadSchema(selectedDb)
+      await openTableData(selectedDb || `db${conn.redisDb ?? 0}`, createdKey, 1)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSavingEdits(false)
+    }
+  }
+
+  const handleRedisDeleteKey = async (keyName: string) => {
+    if (!conn || !keyName) return
+    if (!confirm(`确定删除 Redis Key「${keyName}」吗？此操作不可恢复。`)) return
+    setError(null)
+    try {
+      const q = `"${keyName.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+      await window.sterm.db.execute(conn.id, `DEL ${q}`)
+      if (selectedTable === keyName) {
+        setSelectedTable('')
+        setResult(null)
+      }
+      await loadSchema(selectedDb)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -896,6 +969,16 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                 数据库 ({databases.length})
               </span>
               <div className="flex items-center gap-1">
+                {conn.engine === 'redis' && (
+                  <button
+                    onClick={() => setRedisAddOpen(true)}
+                    className="px-2 py-0.5 rounded bg-accent-600/90 hover:bg-accent-500 text-[11px] text-white flex items-center gap-1"
+                    title="新增或写入 Redis Key 数据"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>新增 Key</span>
+                  </button>
+                )}
                 {conn.engine !== 'redis' && conn.engine !== 'sqlite' && (
                   <button
                     onClick={() => setCreateDbOpen(true)}
@@ -1128,13 +1211,35 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                         新增行
                       </button>
                     )}
-                    <button
-                      onClick={() => void handleOpenStructure(selectedDb, selectedTable, true)}
-                      className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
-                    >
-                      <Pencil className="w-3 h-3" />
-                      设计表
-                    </button>
+                    {conn.engine === 'redis' ? (
+                      <>
+                        <button
+                          onClick={() => {
+                            setRedisDraft((prev) => ({ ...prev, key: selectedTable }))
+                            setRedisAddOpen(true)
+                          }}
+                          className="px-2 py-1 rounded bg-accent-600/90 hover:bg-accent-500 text-white text-[11px] flex items-center gap-1"
+                        >
+                          <Plus className="w-3 h-3" />
+                          写入数据
+                        </button>
+                        <button
+                          onClick={() => void handleRedisDeleteKey(selectedTable)}
+                          className="px-2 py-1 rounded bg-red-600/80 hover:bg-red-500 text-white text-[11px] flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          删除 Key
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => void handleOpenStructure(selectedDb, selectedTable, true)}
+                        className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        设计表
+                      </button>
+                    )}
                     <button
                       onClick={() => void openTableData(selectedDb, selectedTable, page)}
                       className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
@@ -1383,15 +1488,35 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           <button
             onClick={() => {
               const { dbName, tableName } = contextMenu
-              const sql = buildSelectSql(conn.engine, dbName, tableName)
+              const sql =
+                conn.engine === 'redis'
+                  ? `TYPE "${tableName}"`
+                  : buildSelectSql(conn.engine, dbName, tableName)
               openNewQuerySheet(dbName, sql)
               setContextMenu(null)
             }}
             className="w-full px-3 py-1.5 text-left hover:bg-surface-800 flex items-center gap-2"
           >
             <TerminalSquare className="w-3.5 h-3.5 text-slate-400" />
-            <span>在新查询中打开 SQL</span>
+            <span>{conn.engine === 'redis' ? '在命令控制台打开' : '在新查询中打开 SQL'}</span>
           </button>
+
+          {conn.engine === 'redis' && (
+            <>
+              <div className="my-1 border-t border-surface-800" />
+              <button
+                onClick={() => {
+                  const { tableName } = contextMenu
+                  setContextMenu(null)
+                  void handleRedisDeleteKey(tableName)
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-red-500/20 text-red-400 flex items-center gap-2"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>删除 Key (DEL)</span>
+              </button>
+            </>
+          )}
 
           {conn.engine !== 'redis' && (
             <>
@@ -1458,6 +1583,128 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           onClose={() => setDesignModalOpen(false)}
           onChanged={() => void loadTableMetadata(selectedDb, selectedTable)}
         />
+      )}
+
+      {redisAddOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleRedisAddKey(e)}
+            className="w-full max-w-md bg-surface-900 border border-surface-700 rounded-xl shadow-2xl overflow-hidden text-xs"
+          >
+            <div className="px-4 py-3 border-b border-surface-800 flex items-center justify-between">
+              <span className="text-sm font-semibold text-slate-100">
+                Redis 新增 / 写入数据
+              </span>
+              <button
+                type="button"
+                onClick={() => setRedisAddOpen(false)}
+                className="p-1 rounded hover:bg-surface-800 text-slate-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-slate-300 mb-1">数据类型</label>
+                  <select
+                    value={redisDraft.type}
+                    onChange={(e) =>
+                      setRedisDraft((prev) => ({
+                        ...prev,
+                        type: e.target.value as typeof prev.type
+                      }))
+                    }
+                    className="w-full bg-surface-950 border border-surface-700 rounded px-2 py-1.5 text-slate-100"
+                  >
+                    <option value="string">String (SET)</option>
+                    <option value="hash">Hash (HSET)</option>
+                    <option value="list">List (RPUSH)</option>
+                    <option value="set">Set (SADD)</option>
+                    <option value="zset">ZSet (ZADD)</option>
+                    <option value="stream">Stream (XADD)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-300 mb-1">过期时间 TTL (秒，可选)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={redisDraft.ttl}
+                    onChange={(e) => setRedisDraft((prev) => ({ ...prev, ttl: e.target.value }))}
+                    placeholder="留空永不过期"
+                    className="w-full bg-surface-950 border border-surface-700 rounded px-2 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 mb-1">Key 名称 *</label>
+                <input
+                  required
+                  value={redisDraft.key}
+                  onChange={(e) => setRedisDraft((prev) => ({ ...prev, key: e.target.value }))}
+                  placeholder="例如：user:1001"
+                  className="w-full bg-surface-950 border border-surface-700 rounded px-2.5 py-1.5 font-mono text-slate-100"
+                />
+              </div>
+
+              {(redisDraft.type === 'hash' || redisDraft.type === 'stream') && (
+                <div>
+                  <label className="block text-slate-300 mb-1">Field 字段名 *</label>
+                  <input
+                    required
+                    value={redisDraft.field}
+                    onChange={(e) => setRedisDraft((prev) => ({ ...prev, field: e.target.value }))}
+                    placeholder={redisDraft.type === 'stream' ? '例如：payload' : '例如：name'}
+                    className="w-full bg-surface-950 border border-surface-700 rounded px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+              )}
+
+              {redisDraft.type === 'zset' && (
+                <div>
+                  <label className="block text-slate-300 mb-1">Score 分值</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={redisDraft.score}
+                    onChange={(e) => setRedisDraft((prev) => ({ ...prev, score: e.target.value }))}
+                    className="w-full bg-surface-950 border border-surface-700 rounded px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-300 mb-1">Value 值 *</label>
+                <textarea
+                  required
+                  rows={3}
+                  value={redisDraft.value}
+                  onChange={(e) => setRedisDraft((prev) => ({ ...prev, value: e.target.value }))}
+                  placeholder="输入要写入的值（支持 JSON 文本）"
+                  className="w-full bg-surface-950 border border-surface-700 rounded px-2.5 py-1.5 font-mono text-slate-100 resize-none"
+                />
+              </div>
+            </div>
+            <div className="px-4 py-3 border-t border-surface-800 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRedisAddOpen(false)}
+                className="px-3 py-1.5 rounded bg-surface-800 text-slate-300"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdits || !redisDraft.key.trim()}
+                className="px-4 py-1.5 rounded bg-accent-600 hover:bg-accent-500 text-white font-medium disabled:opacity-50"
+              >
+                {savingEdits ? '写入中...' : '确认写入'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {insertModalOpen && selectedDb && selectedTable && (

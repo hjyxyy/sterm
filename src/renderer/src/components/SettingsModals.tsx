@@ -312,15 +312,27 @@ export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose 
   const [keyFilePath, setKeyFilePath] = useState(
     vaultStatus?.keyFilePath || vaultStatus?.defaultKeyFilePath || ''
   )
+  const [privateKeyPath, setPrivateKeyPath] = useState(vaultStatus?.privateKeyPath || '')
+  const [keyPassphrase, setKeyPassphrase] = useState('')
   const [passphrase, setPassphrase] = useState('')
   const [confirmPassphrase, setConfirmPassphrase] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const handlePickFile = async () => {
+  const handlePickPubFile = async () => {
     const picked = await window.sterm.vault.pickKeyFile()
-    if (picked) setKeyFilePath(picked)
+    if (picked) {
+      setKeyFilePath(picked)
+      if (picked.endsWith('.pub')) {
+        setPrivateKeyPath(picked.slice(0, -4))
+      }
+    }
+  }
+
+  const handlePickPrivFile = async () => {
+    const picked = await window.sterm.vault.pickKeyFile()
+    if (picked) setPrivateKeyPath(picked)
   }
 
   const handleSave = async (e: React.FormEvent) => {
@@ -331,10 +343,15 @@ export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose 
     try {
       if (mode === 'keyfile') {
         if (!keyFilePath.trim()) {
-          throw new Error('请填写或选择本地密钥文件路径')
+          throw new Error('请填写或选择 RSA 公钥文件路径（如 ~/.ssh/id_rsa.pub）')
         }
-        await window.sterm.vault.useKeyFile(keyFilePath.trim())
-        setNotice('已切换为密钥文件加密，所有凭据已自动重新加密落盘。')
+        await window.sterm.vault.useKeyFile(
+          keyFilePath.trim(),
+          privateKeyPath.trim() || undefined,
+          keyPassphrase || undefined
+        )
+        setKeyPassphrase('')
+        setNotice('已启用 RSA 公私钥信封加密（公钥加密 / 配对私钥解密），所有凭据已重新加密落盘。')
       } else {
         if (passphrase.length < 4) {
           throw new Error('独立主密码长度至少为 4 位')
@@ -364,7 +381,7 @@ export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose 
         <div className="px-4 py-3 border-b border-surface-800 flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
             <Lock className="w-4 h-4 text-emerald-400" />
-            <span>本地加密设置（AES-256-GCM · 独立跨平台）</span>
+            <span>本地加密设置（RSA 公私钥配对 / 独立主密码）</span>
           </div>
           <button
             type="button"
@@ -377,10 +394,10 @@ export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose 
 
         <div className="p-4 space-y-4">
           <div className="p-3 rounded-lg bg-surface-950 border border-surface-800 space-y-1 text-[11px] text-slate-400">
-            <div className="flex items-center justify-between">
-              <span>当前加密模式：</span>
-              <span className="text-emerald-300 font-medium">
-                {vaultStatus?.mode === 'passphrase' ? '独立主密码' : '本地密钥文件'}
+            <div className="flex items-center justify-between gap-2">
+              <span className="shrink-0">加密算法：</span>
+              <span className="text-emerald-300 font-medium truncate">
+                {vaultStatus?.algorithm || 'RSA-OAEP + AES-256-GCM'}
               </span>
             </div>
             {vaultStatus?.keyFingerprint && (
@@ -413,9 +430,9 @@ export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose 
             >
               <div className="flex items-center gap-1.5 font-semibold mb-0.5">
                 <FileKey2 className="w-3.5 h-3.5 text-blue-400" />
-                <span>密钥文件（免输密码）</span>
+                <span>RSA 公私钥配对</span>
               </div>
-              <div className="text-[10px] text-slate-400">默认使用 ~/.ssh/id_rsa.pub</div>
+              <div className="text-[10px] text-slate-400">id_rsa.pub 加密 · id_rsa 解密</div>
             </button>
 
             <button
@@ -436,28 +453,77 @@ export const VaultSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose 
           </div>
 
           {mode === 'keyfile' ? (
-            <div className="space-y-2">
-              <label className="block text-slate-300">密钥文件路径</label>
-              <div className="flex items-center gap-1.5">
-                <input
-                  value={keyFilePath}
-                  onChange={(e) => setKeyFilePath(e.target.value)}
-                  placeholder="~/.ssh/id_rsa.pub"
-                  className="flex-1 bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handlePickFile()}
-                  className="px-2.5 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-slate-200 flex items-center gap-1 shrink-0"
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  <span>浏览</span>
-                </button>
+            <div className="space-y-2.5">
+              <div>
+                <label className="block text-slate-300 mb-1">RSA 公钥路径（用于加密）</label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={keyFilePath}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      setKeyFilePath(val)
+                      if (val.endsWith('.pub')) setPrivateKeyPath(val.slice(0, -4))
+                    }}
+                    placeholder="~/.ssh/id_rsa.pub"
+                    className="flex-1 bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePickPubFile()}
+                    className="px-2.5 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-slate-200 flex items-center gap-1 shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>浏览</span>
+                  </button>
+                </div>
               </div>
+
+              <div>
+                <label className="block text-slate-300 mb-1">
+                  配对 RSA 私钥路径（用于解密，默认同名去掉 .pub）
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={privateKeyPath}
+                    onChange={(e) => setPrivateKeyPath(e.target.value)}
+                    placeholder="~/.ssh/id_rsa"
+                    className="flex-1 bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 font-mono text-slate-100 focus:outline-none focus:border-accent-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePickPrivFile()}
+                    className="px-2.5 py-1.5 rounded-md bg-surface-800 hover:bg-surface-700 text-slate-200 flex items-center gap-1 shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>浏览</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 mb-1">
+                  私钥保护口令（若私钥未设口令请留空）
+                </label>
+                <input
+                  type="password"
+                  value={keyPassphrase}
+                  onChange={(e) => setKeyPassphrase(e.target.value)}
+                  placeholder="可选"
+                  className="w-full bg-surface-950 border border-surface-700 rounded-md px-2.5 py-1.5 text-slate-100 focus:outline-none focus:border-accent-500"
+                />
+              </div>
+
               {vaultStatus?.defaultKeyFilePath && keyFilePath !== vaultStatus.defaultKeyFilePath && (
                 <button
                   type="button"
-                  onClick={() => setKeyFilePath(vaultStatus.defaultKeyFilePath)}
+                  onClick={() => {
+                    setKeyFilePath(vaultStatus.defaultKeyFilePath)
+                    setPrivateKeyPath(
+                      vaultStatus.defaultKeyFilePath.endsWith('.pub')
+                        ? vaultStatus.defaultKeyFilePath.slice(0, -4)
+                        : ''
+                    )
+                  }}
                   className="text-[11px] text-accent-400 hover:underline"
                 >
                   恢复默认：{vaultStatus.defaultKeyFilePath}

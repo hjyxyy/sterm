@@ -23,8 +23,12 @@ const api = {
     status: (): Promise<VaultStatus> => ipcRenderer.invoke('vault:status'),
     unlock: (passphrase: string): Promise<VaultStatus> =>
       ipcRenderer.invoke('vault:unlock', passphrase),
-    useKeyFile: (filePath: string): Promise<VaultStatus> =>
-      ipcRenderer.invoke('vault:useKeyFile', filePath),
+    useKeyFile: (
+      filePath: string,
+      privateKeyPath?: string,
+      keyPassphrase?: string
+    ): Promise<VaultStatus> =>
+      ipcRenderer.invoke('vault:useKeyFile', filePath, privateKeyPath, keyPassphrase),
     usePassphrase: (passphrase: string): Promise<VaultStatus> =>
       ipcRenderer.invoke('vault:usePassphrase', passphrase),
     pickKeyFile: (): Promise<string | null> => ipcRenderer.invoke('vault:pickKeyFile')

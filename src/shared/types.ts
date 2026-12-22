@@ -213,8 +213,12 @@ export type VaultMode = 'keyfile' | 'passphrase'
 export interface VaultStatus {
   mode: VaultMode
   unlocked: boolean
+  algorithm: string
   keyFilePath: string
   keyFileExists: boolean
+  privateKeyPath: string
+  privateKeyExists: boolean
+  needsKeyPassphrase?: boolean
   keyFingerprint?: string
   defaultKeyFilePath: string
   workspaceFilePath: string

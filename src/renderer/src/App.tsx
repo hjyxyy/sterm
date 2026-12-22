@@ -107,19 +107,23 @@ export default function App() {
               <p className="text-xs text-slate-400">
                 {vaultStatus.mode === 'passphrase'
                   ? '请输入你设置的独立主密码以解密连接与凭据'
-                  : `未找到密钥文件：${vaultStatus.keyFilePath}`}
+                  : vaultStatus.needsKeyPassphrase
+                    ? `请输入 RSA 私钥 (${vaultStatus.privateKeyPath}) 的保护口令`
+                    : `未找到配对 RSA 公私钥：${vaultStatus.keyFilePath}`}
               </p>
             </div>
           </div>
 
-          {vaultStatus.mode === 'passphrase' ? (
+          {vaultStatus.mode === 'passphrase' || vaultStatus.needsKeyPassphrase ? (
             <form onSubmit={(e) => void handleUnlockPassphrase(e)} className="space-y-3">
               <input
                 type="password"
                 autoFocus
                 value={unlockPass}
                 onChange={(e) => setUnlockPass(e.target.value)}
-                placeholder="输入独立主密码..."
+                placeholder={
+                  vaultStatus.needsKeyPassphrase ? '输入 RSA 私钥口令...' : '输入独立主密码...'
+                }
                 className="w-full bg-surface-950 border border-surface-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-accent-500"
               />
               {unlockError && (
@@ -138,7 +142,7 @@ export default function App() {
           ) : (
             <div className="space-y-3 text-xs">
               <p className="text-slate-400 leading-relaxed">
-                默认使用本地 <code className="text-slate-200">~/.ssh/id_rsa.pub</code> 作为加密密钥文件，当前路径下未检测到该文件。你可以选择其他密钥文件，或改用独立主密码。
+                默认使用本地 RSA 公私钥对（<code className="text-slate-200">~/.ssh/id_rsa.pub</code> 加密、<code className="text-slate-200">~/.ssh/id_rsa</code> 解密）。当前路径下缺少公钥或私钥文件，你可以选择其他 RSA 密钥或改用独立主密码。
               </p>
               {unlockError && (
                 <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded px-2.5 py-1.5">

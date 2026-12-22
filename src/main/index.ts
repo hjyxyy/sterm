@@ -58,7 +58,11 @@ function registerIpcHandlers(): void {
   // Vault Encryption Settings (Keyfile ~/.ssh/id_rsa.pub or Passphrase)
   ipcMain.handle('vault:status', () => store.getVaultStatus())
   ipcMain.handle('vault:unlock', (_e, passphrase: string) => store.unlockVault(passphrase))
-  ipcMain.handle('vault:useKeyFile', (_e, filePath: string) => store.setVaultKeyFile(filePath))
+  ipcMain.handle(
+    'vault:useKeyFile',
+    (_e, filePath: string, privateKeyPath?: string, keyPassphrase?: string) =>
+      store.setVaultKeyFile(filePath, privateKeyPath, keyPassphrase)
+  )
   ipcMain.handle('vault:usePassphrase', (_e, passphrase: string) =>
     store.setVaultPassphrase(passphrase)
   )

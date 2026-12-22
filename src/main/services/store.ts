@@ -212,9 +212,13 @@ export class WorkspaceStore {
     return this.getVaultStatus()
   }
 
-  setVaultKeyFile(keyFilePath: string): VaultStatus {
+  setVaultKeyFile(
+    keyFilePath: string,
+    privateKeyPath?: string,
+    keyPassphrase?: string
+  ): VaultStatus {
     const current = this.vault.isUnlocked() ? this.getData() : null
-    this.vault.configureKeyFile(keyFilePath)
+    this.vault.configureKeyFile(keyFilePath, privateKeyPath, keyPassphrase)
     if (current) {
       this.saveData(current)
     } else {

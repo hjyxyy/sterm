@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import {
   AlertTriangle,
   Bot,
+  Check,
+  Copy,
   CornerDownLeft,
   Send,
   Settings,
@@ -25,16 +29,73 @@ interface UiMessage {
   error?: boolean
 }
 
-const DANGEROUS_CMD_REGEX = /\b(rm\s+-rf|mkfs|dd\s+if=|shutdown|reboot|kill\s+-9|DROP\s+DATABASE|TRUNCATE\s+TABLE)\b/i
+const DANGEROUS_CMD_REGEX =
+  /\b(rm\s+-rf|mkfs|dd\s+if=|shutdown|reboot|kill\s+-9|DROP\s+DATABASE|TRUNCATE\s+TABLE)\b/i
 
-function extractCodeBlocks(text: string): Array<{ lang: string; code: string }> {
-  const blocks: Array<{ lang: string; code: string }> = []
-  const regex = /```(\w*)\n([\s\S]*?)```/g
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(text)) !== null) {
-    blocks.push({ lang: match[1] || 'text', code: match[2].trim() })
+const CodeBlockCard: React.FC<{
+  lang: string
+  code: string
+  canApply: boolean
+  applyLabel: string
+  onApply: (code: string) => void
+}> = ({ lang, code, canApply, applyLabel, onApply }) => {
+  const [copied, setCopied] = useState(false)
+  const isDanger = DANGEROUS_CMD_REGEX.test(code)
+
+  const handleCopy = () => {
+    void navigator.clipboard.writeText(code)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
   }
-  return blocks
+
+  return (
+    <div className="my-2 rounded-lg border border-surface-700 bg-surface-950 overflow-hidden">
+      <div className="px-2.5 py-1 bg-surface-900 border-b border-surface-800 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="text-[10px] font-mono uppercase text-slate-400">{lang || 'code'}</span>
+          {isDanger && (
+            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[10px]">
+              <AlertTriangle className="w-2.5 h-2.5" />
+              高危
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="px-1.5 py-0.5 rounded hover:bg-surface-800 text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1"
+            title="复制代码"
+          >
+            {copied ? (
+              <>
+                <Check className="w-3 h-3 text-emerald-400" />
+                <span className="text-emerald-400">已复制</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3 h-3" />
+                <span>复制</span>
+              </>
+            )}
+          </button>
+          {canApply && (
+            <button
+              type="button"
+              onClick={() => onApply(code)}
+              className="px-2 py-0.5 rounded bg-accent-600/85 hover:bg-accent-500 text-white text-[10px] flex items-center gap-1"
+            >
+              <CornerDownLeft className="w-3 h-3" />
+              <span>{applyLabel}</span>
+            </button>
+          )}
+        </div>
+      </div>
+      <pre className="p-2.5 overflow-x-auto font-mono text-[11px] leading-relaxed text-emerald-300 m-0">
+        <code>{code}</code>
+      </pre>
+    </div>
+  )
 }
 
 export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
@@ -88,7 +149,11 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
       setMessages((prev) =>
         prev.map((m) =>
           m.id === requestId
-            ? { ...m, content: m.content ? `${m.content}\n\n[错误] ${message}` : message, error: true }
+            ? {
+                ...m,
+                content: m.content ? `${m.content}\n\n[错误] ${message}` : message,
+                error: true
+              }
             : m
         )
       )
@@ -184,6 +249,12 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
     }
   }
 
+  const canApplyCode = Boolean(
+    activeTab &&
+      ((activeTab.kind === 'terminal' && activeTab.sessionId) || activeTab.kind === 'database')
+  )
+  const applyLabel = activeTab?.kind === 'terminal' ? '填入终端' : '填入 SQL'
+
   return (
     <aside className="w-80 shrink-0 bg-surface-900 border-l border-surface-800 flex flex-col h-full">
       <div className="p-2.5 border-b border-surface-800 space-y-2">
@@ -252,7 +323,7 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
       </div>
 
       {/* 消息列表 */}
-      <div ref={listRef} className="flex-1 overflow-y-auto p-3 space-y-3">
+      <div ref={listRef} className="flex-1 overflow-y-auto p-3 space-y-3 select-text">
         {messages.length === 0 ? (
           <div className="space-y-2 pt-4">
             <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -281,54 +352,97 @@ export const AiDrawer: React.FC<AiDrawerProps> = ({ onOpenAiSettings }) => {
             </div>
           </div>
         ) : (
-          messages.map((m) => {
-            const codeBlocks = m.role === 'assistant' ? extractCodeBlocks(m.content) : []
-            return (
-              <div
-                key={m.id}
-                className={`rounded-lg p-2.5 text-xs leading-relaxed ${
-                  m.role === 'user'
-                    ? 'bg-accent-600/20 border border-accent-500/30 text-slate-100 ml-4'
-                    : m.error
-                      ? 'bg-red-500/10 border border-red-500/30 text-red-300'
-                      : 'bg-surface-850 border border-surface-800 text-slate-200'
-                }`}
-              >
-                <div className="whitespace-pre-wrap break-words font-sans">
-                  {m.content || (streamingReqId === m.id ? '思考中...' : '')}
-                </div>
-
-                {codeBlocks.length > 0 && activeTab && (
-                  <div className="mt-2 pt-2 border-t border-surface-700/70 space-y-1.5">
-                    {codeBlocks.map((b, idx) => {
-                      const isDanger = DANGEROUS_CMD_REGEX.test(b.code)
+          messages.map((m) => (
+            <div
+              key={m.id}
+              className={`rounded-lg p-2.5 text-xs leading-relaxed ${
+                m.role === 'user'
+                  ? 'bg-accent-600/20 border border-accent-500/30 text-slate-100 ml-4 whitespace-pre-wrap break-words'
+                  : m.error
+                    ? 'bg-red-500/10 border border-red-500/30 text-red-300 whitespace-pre-wrap break-words'
+                    : 'bg-surface-850 border border-surface-800 text-slate-200 break-words'
+              }`}
+            >
+              {m.role === 'user' || m.error ? (
+                m.content
+              ) : !m.content && streamingReqId === m.id ? (
+                <span className="text-slate-400 animate-pulse">思考中...</span>
+              ) : (
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  components={{
+                    h1: ({ children }) => (
+                      <h1 className="text-sm font-bold text-white mt-2.5 mb-1.5">{children}</h1>
+                    ),
+                    h2: ({ children }) => (
+                      <h2 className="text-[13px] font-bold text-white mt-2.5 mb-1">{children}</h2>
+                    ),
+                    h3: ({ children }) => (
+                      <h3 className="text-xs font-semibold text-blue-300 mt-2 mb-1">{children}</h3>
+                    ),
+                    p: ({ children }) => <p className="my-1.5 leading-relaxed">{children}</p>,
+                    strong: ({ children }) => (
+                      <strong className="font-semibold text-white">{children}</strong>
+                    ),
+                    ul: ({ children }) => (
+                      <ul className="list-disc pl-4 my-1.5 space-y-1">{children}</ul>
+                    ),
+                    ol: ({ children }) => (
+                      <ol className="list-decimal pl-4 my-1.5 space-y-1">{children}</ol>
+                    ),
+                    li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+                    hr: () => <hr className="my-2.5 border-surface-700" />,
+                    blockquote: ({ children }) => (
+                      <blockquote className="border-l-2 border-accent-500 pl-2.5 my-2 text-slate-300 italic">
+                        {children}
+                      </blockquote>
+                    ),
+                    table: ({ children }) => (
+                      <div className="overflow-x-auto my-2">
+                        <table className="w-full text-[11px] border-collapse border border-surface-700">
+                          {children}
+                        </table>
+                      </div>
+                    ),
+                    th: ({ children }) => (
+                      <th className="border border-surface-700 bg-surface-900 px-2 py-1 text-left font-semibold text-slate-200">
+                        {children}
+                      </th>
+                    ),
+                    td: ({ children }) => (
+                      <td className="border border-surface-700 px-2 py-1 text-slate-300">
+                        {children}
+                      </td>
+                    ),
+                    pre: ({ children }) => <>{children}</>,
+                    code: ({ className, children }) => {
+                      const match = /language-(\w+)/.exec(className || '')
+                      const text = String(children).replace(/\n$/, '')
+                      const isBlock = Boolean(match) || text.includes('\n')
+                      if (isBlock) {
+                        return (
+                          <CodeBlockCard
+                            lang={match ? match[1] : 'text'}
+                            code={text}
+                            canApply={canApplyCode}
+                            applyLabel={applyLabel}
+                            onApply={handleApplyCode}
+                          />
+                        )
+                      }
                       return (
-                        <div key={idx} className="flex items-center justify-between gap-2">
-                          {isDanger ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] text-amber-400">
-                              <AlertTriangle className="w-3 h-3" />
-                              含高危操作
-                            </span>
-                          ) : (
-                            <span className="text-[10px] text-slate-500 uppercase">{b.lang}</span>
-                          )}
-                          <button
-                            onClick={() => handleApplyCode(b.code)}
-                            className="px-2 py-0.5 rounded bg-accent-600/80 hover:bg-accent-500 text-white text-[11px] flex items-center gap-1"
-                          >
-                            <CornerDownLeft className="w-3 h-3" />
-                            <span>
-                              {activeTab.kind === 'terminal' ? '填入终端' : '填入 SQL 编辑器'}
-                            </span>
-                          </button>
-                        </div>
+                        <code className="px-1.5 py-0.5 mx-0.5 rounded bg-surface-950 border border-surface-700/80 font-mono text-[11px] text-blue-300">
+                          {children}
+                        </code>
                       )
-                    })}
-                  </div>
-                )}
-              </div>
-            )
-          })
+                    }
+                  }}
+                >
+                  {m.content}
+                </ReactMarkdown>
+              )}
+            </div>
+          ))
         )}
       </div>
 

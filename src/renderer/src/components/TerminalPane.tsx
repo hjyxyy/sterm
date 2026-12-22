@@ -24,6 +24,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
   const [currentLine, setCurrentLine] = useState('')
   const [cmdHistory, setCmdHistory] = useState<string[]>([])
   const [hintsEnabled, setHintsEnabled] = useState(true)
+  const [ghostDismissed, setGhostDismissed] = useState(false)
+  const [cursorPos, setCursorPos] = useState<{
+    left: number
+    top: number
+    cellHeight: number
+  } | null>(null)
 
   const host = workspace.hosts.find((h) => h.id === tab.hostId)
   const resolved = useMemo(() => {
@@ -41,10 +47,42 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
     [hintsEnabled, currentLine, cmdHistory]
   )
 
-  const suggestionsRef = useRef<CommandSuggestion[]>(suggestions)
+  // 计算行内淡灰色幽灵补全文本（仅前缀严格匹配时显示）
+  const ghostSuggestion = useMemo(() => {
+    if (!hintsEnabled || ghostDismissed || !currentLine || suggestions.length === 0) return null
+    const best = suggestions.find(
+      (s) =>
+        s.command.toLowerCase().startsWith(currentLine.toLowerCase()) &&
+        s.command.length > currentLine.length
+    )
+    if (!best) return null
+    return {
+      item: best,
+      suffix: best.command.slice(currentLine.length)
+    }
+  }, [hintsEnabled, ghostDismissed, currentLine, suggestions])
+
+  const ghostRef = useRef(ghostSuggestion)
   useEffect(() => {
-    suggestionsRef.current = suggestions
-  }, [suggestions])
+    ghostRef.current = ghostSuggestion
+  }, [ghostSuggestion])
+
+  const syncCursorPos = () => {
+    const term = termRef.current
+    const container = containerRef.current
+    if (!term || !container || term.cols <= 0 || term.rows <= 0) return
+    const screenEl = container.querySelector('.xterm-screen') as HTMLElement | null
+    if (!screenEl) return
+    const screenRect = screenEl.getBoundingClientRect()
+    const containerRect = container.getBoundingClientRect()
+    if (screenRect.width <= 0 || screenRect.height <= 0) return
+
+    const cellW = screenRect.width / term.cols
+    const cellH = screenRect.height / term.rows
+    const left = screenRect.left - containerRect.left + term.buffer.active.cursorX * cellW
+    const top = screenRect.top - containerRect.top + term.buffer.active.cursorY * cellH
+    setCursorPos({ left, top, cellHeight: cellH })
+  }
 
   const applySuggestion = (suggestion: CommandSuggestion) => {
     const sid = sessionIdRef.current
@@ -57,6 +95,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
         window.sterm.ssh.write(sid, suffix)
         inputBufferRef.current = target
         setCurrentLine(target)
+        setGhostDismissed(false)
       }
     } else {
       // 删除已输入字符再写入完整命令
@@ -64,6 +103,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
       window.sterm.ssh.write(sid, backspaces + target)
       inputBufferRef.current = target
       setCurrentLine(target)
+      setGhostDismissed(false)
     }
     termRef.current?.focus()
   }
@@ -104,15 +144,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
     termRef.current = term
     fitRef.current = fit
 
-    // Alt/Option + ArrowRight 快速采纳第一条命令补全建议
+    // 右方向键 →（或 Alt+→）直接采纳行内幽灵补全；Esc 临时隐藏当前幽灵提示
     term.attachCustomKeyEventHandler((ev) => {
-      if (ev.type === 'keydown' && ev.altKey && ev.key === 'ArrowRight') {
-        const first = suggestionsRef.current[0]
-        if (first) {
+      if (ev.type === 'keydown' && ev.key === 'ArrowRight' && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+        const ghost = ghostRef.current
+        if (ghost) {
           ev.preventDefault()
-          applySuggestion(first)
+          applySuggestion(ghost.item)
           return false
         }
+      }
+      if (ev.type === 'keydown' && ev.key === 'Escape' && ghostRef.current) {
+        setGhostDismissed(true)
+      }
+      if (ev.type === 'keydown' && (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+        // 用户使用方向键回退编辑或翻历史时，暂停幽灵补全避免错位
+        setGhostDismissed(true)
       }
       return true
     })
@@ -130,7 +177,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
 
     const unsubData = window.sterm.ssh.onData((payload) => {
       if (payload.sessionId !== currentSessionId) return
-      term.write(payload.data)
+      term.write(payload.data, () => {
+        syncCursorPos()
+      })
       updateTab(tab.id, (prev) => {
         if (prev.kind !== 'terminal') return prev
         const nextOut = (prev.recentOutput + payload.data).slice(-4000)
@@ -160,7 +209,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
       if (currentSessionId) {
         window.sterm.ssh.write(currentSessionId, data)
       }
-      // 跟踪当前输入行以提供实时命令提示补全
+      // 跟踪当前输入行以提供实时行内幽灵补全与底部候选
       if (data === '\r' || data === '\n') {
         const committed = inputBufferRef.current.trim()
         if (committed.length >= 2) {
@@ -168,27 +217,37 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
         }
         inputBufferRef.current = ''
         setCurrentLine('')
+        setGhostDismissed(false)
       } else if (data === '\x7f' || data === '\b') {
         inputBufferRef.current = inputBufferRef.current.slice(0, -1)
         setCurrentLine(inputBufferRef.current)
+        setGhostDismissed(false)
       } else if (data === '\x03' || data === '\x15') {
         // Ctrl+C / Ctrl+U
         inputBufferRef.current = ''
         setCurrentLine('')
+        setGhostDismissed(false)
+      } else if (data === '\t') {
+        // 原生 Tab 交给远端补全路径，暂隐藏本地幽灵避免冲突
+        setGhostDismissed(true)
       } else if (data.length === 1 && data >= ' ' && data <= '~') {
         inputBufferRef.current += data
         setCurrentLine(inputBufferRef.current)
+        setGhostDismissed(false)
       } else if (data.startsWith('\x1b')) {
-        // 忽略方向键等 ANSI 控制序列，不污染缓冲
+        // 忽略 ANSI 控制序列
       } else if (!/[\r\n\x00-\x1f]/.test(data)) {
         inputBufferRef.current += data
         setCurrentLine(inputBufferRef.current)
+        setGhostDismissed(false)
       }
+      requestAnimationFrame(() => syncCursorPos())
     })
 
     const ro = new ResizeObserver(() => {
       try {
         fit.fit()
+        syncCursorPos()
         if (currentSessionId) {
           window.sterm.ssh.resize(currentSessionId, term.cols, term.rows)
         }
@@ -327,13 +386,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
         </div>
       </div>
 
-      <div ref={containerRef} className="flex-1 p-2 overflow-hidden" />
+      <div className="flex-1 relative overflow-hidden">
+        <div ref={containerRef} className="h-full w-full p-2 overflow-hidden" />
+        {/* 行内淡灰色幽灵补全提示（紧贴光标正后方，按 → 直接采纳） */}
+        {ghostSuggestion && cursorPos && tab.status === 'connected' && (
+          <span
+            aria-hidden="true"
+            style={{
+              left: `${cursorPos.left}px`,
+              top: `${cursorPos.top}px`,
+              lineHeight: `${cursorPos.cellHeight}px`,
+              height: `${cursorPos.cellHeight}px`,
+              fontSize: '13px',
+              fontFamily: "'JetBrains Mono', Menlo, Monaco, Consolas, monospace"
+            }}
+            className="pointer-events-none select-none absolute z-20 whitespace-pre text-slate-500/75"
+          >
+            {ghostSuggestion.suffix}
+          </span>
+        )}
+      </div>
 
-      {/* 底部实时命令补全建议条 */}
+      {/* 底部实时命令补全建议条（保留多候选列表） */}
       {hintsEnabled && suggestions.length > 0 && (
         <div className="px-3 py-1.5 bg-surface-900 border-t border-surface-800 flex items-center gap-2 overflow-x-auto shrink-0">
           <span className="text-[10px] text-slate-500 shrink-0">
-            建议 (⌥/Alt+→ 补全):
+            建议 (按 → 补全):
           </span>
           {suggestions.map((s) => (
             <button

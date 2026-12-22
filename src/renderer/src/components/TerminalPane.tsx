@@ -6,10 +6,9 @@ import { FolderOpen, History, RefreshCw, Shield, Sparkles, Trash2 } from 'lucide
 import { resolveHostSshConfig } from '@shared/inheritance'
 import { useAppStore, type OpenTab } from '../store/useAppStore'
 import {
-  appendPersistedHistory,
   getCommandSuggestions,
-  loadPersistedHistory,
   mergeCommandHistories,
+  purgeLegacyLocalHistory,
   type CommandSuggestion
 } from '../utils/commandSuggestions'
 import { extractOsc7Path, resolveCdTarget } from '../utils/cdTracker'
@@ -30,7 +29,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
 
   const [reconnectTick, setReconnectTick] = useState(0)
   const [currentLine, setCurrentLine] = useState('')
-  const [cmdHistory, setCmdHistory] = useState<string[]>(() => loadPersistedHistory(tab.hostId))
+  const [cmdHistory, setCmdHistory] = useState<string[]>([])
+
+  useEffect(() => {
+    purgeLegacyLocalHistory()
+  }, [])
   const [hintsEnabled, setHintsEnabled] = useState(true)
   const [sftpOpen, setSftpOpen] = useState(false)
   const [ghostDismissed, setGhostDismissed] = useState(false)
@@ -236,7 +239,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
       if (data === '\r' || data === '\n') {
         const committed = inputBufferRef.current.trim()
         if (committed.length >= 2) {
-          appendPersistedHistory(host.id, committed)
           setCmdHistory((prev) => mergeCommandHistories(prev, [committed]))
         }
         const nextDir = resolveCdTarget(

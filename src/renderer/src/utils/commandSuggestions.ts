@@ -4,9 +4,9 @@ export interface CommandSuggestion {
   source: 'history' | 'builtin'
 }
 
-const GLOBAL_HISTORY_KEY = 'sterm:cmd-history:global'
 const MAX_HISTORY_ITEMS = 300
-const SENSITIVE_CMD_REGEX = /(password\s*=|passwd\b|mysql\s+.*-p\S+|export\s+\w*(KEY|TOKEN|SECRET|PASS)\w*=)/i
+const SENSITIVE_CMD_REGEX =
+  /(password\s*=|passwd\b|mysql\s+.*-p\S+|export\s+\w*(KEY|TOKEN|SECRET|PASS)\w*=)/i
 
 export function isSafeHistoryCommand(cmd: string): boolean {
   const c = cmd.trim()
@@ -15,38 +15,24 @@ export function isSafeHistoryCommand(cmd: string): boolean {
   return true
 }
 
-export function loadPersistedHistory(hostId: string): string[] {
+/**
+ * 清理旧版本可能写入过 localStorage 的命令历史，保证本机零残留
+ */
+export function purgeLegacyLocalHistory(): void {
   try {
-    const globalRaw = localStorage.getItem(GLOBAL_HISTORY_KEY)
-    const hostRaw = localStorage.getItem(`sterm:cmd-history:${hostId}`)
-    const globalList = globalRaw ? (JSON.parse(globalRaw) as string[]) : []
-    const hostList = hostRaw ? (JSON.parse(hostRaw) as string[]) : []
-    // hostList 放后面（权重更高，getCommandSuggestions 从尾部往前优先匹配）
-    return mergeCommandHistories(globalList, hostList)
-  } catch {
-    return []
-  }
-}
-
-export function appendPersistedHistory(hostId: string, command: string): void {
-  if (!isSafeHistoryCommand(command)) return
-  const cleaned = command.trim()
-  const writeList = (key: string) => {
-    try {
-      const raw = localStorage.getItem(key)
-      const prev = raw ? (JSON.parse(raw) as string[]) : []
-      const next = [...prev.filter((c) => c !== cleaned), cleaned].slice(-MAX_HISTORY_ITEMS)
-      localStorage.setItem(key, JSON.stringify(next))
-    } catch {
-      // ignore storage quota errors
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i)
+      if (k && k.startsWith('sterm:cmd-history:')) {
+        localStorage.removeItem(k)
+      }
     }
+  } catch {
+    // ignore
   }
-  writeList(GLOBAL_HISTORY_KEY)
-  writeList(`sterm:cmd-history:${hostId}`)
 }
 
 /**
- * 合并多来源历史（越靠后优先级越高），自动去重并保留最近顺序
+ * 合并多来源历史（越靠后优先级越高），自动去重并保留最近顺序（仅存内存）
  */
 export function mergeCommandHistories(...lists: string[][]): string[] {
   const combined: string[] = []

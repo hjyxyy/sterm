@@ -6,6 +6,7 @@ import { FolderOpen, History, RefreshCw, Shield, Sparkles, Trash2 } from 'lucide
 import { resolveHostSshConfig } from '@shared/inheritance'
 import { useAppStore, type OpenTab } from '../store/useAppStore'
 import { getCommandSuggestions, type CommandSuggestion } from '../utils/commandSuggestions'
+import { extractOsc7Path, resolveCdTarget } from '../utils/cdTracker'
 import { SftpDrawer } from './SftpDrawer'
 
 interface TerminalPaneProps {
@@ -27,6 +28,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
   const [hintsEnabled, setHintsEnabled] = useState(true)
   const [sftpOpen, setSftpOpen] = useState(false)
   const [ghostDismissed, setGhostDismissed] = useState(false)
+  const [trackedCwd, setTrackedCwd] = useState<string | null>(null)
+  const [followSignal, setFollowSignal] = useState(0)
+  const homeDirRef = useRef<string>('/')
+  const currentDirRef = useRef<string>('/')
+  const prevDirRef = useRef<string>('/')
   const [cursorPos, setCursorPos] = useState<{
     left: number
     top: number
@@ -179,6 +185,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
 
     const unsubData = window.sterm.ssh.onData((payload) => {
       if (payload.sessionId !== currentSessionId) return
+      const oscPath = extractOsc7Path(payload.data)
+      if (oscPath) {
+        if (currentDirRef.current !== oscPath) {
+          prevDirRef.current = currentDirRef.current
+          currentDirRef.current = oscPath
+        }
+        setTrackedCwd(oscPath)
+        setFollowSignal((n) => n + 1)
+      }
       term.write(payload.data, () => {
         syncCursorPos()
       })
@@ -211,11 +226,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
       if (currentSessionId) {
         window.sterm.ssh.write(currentSessionId, data)
       }
-      // 跟踪当前输入行以提供实时行内幽灵补全与底部候选
+      // 跟踪当前输入行以提供实时行内幽灵补全、底部候选与终端 cd 目录跟随
       if (data === '\r' || data === '\n') {
         const committed = inputBufferRef.current.trim()
         if (committed.length >= 2) {
           setCmdHistory((prev) => [...prev.filter((c) => c !== committed), committed].slice(-100))
+        }
+        const nextDir = resolveCdTarget(
+          committed,
+          currentDirRef.current,
+          homeDirRef.current,
+          prevDirRef.current
+        )
+        if (nextDir) {
+          prevDirRef.current = currentDirRef.current
+          currentDirRef.current = nextDir
+          setTimeout(() => {
+            setTrackedCwd(nextDir)
+            setFollowSignal((n) => n + 1)
+          }, 150)
         }
         inputBufferRef.current = ''
         setCurrentLine('')
@@ -453,6 +482,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, active }) => {
           <SftpDrawer
             sessionId={tab.sessionId}
             connected={tab.status === 'connected'}
+            followPath={trackedCwd}
+            followSignal={followSignal}
+            onCwdChange={(newCwd, isInitialHome) => {
+              if (isInitialHome) {
+                homeDirRef.current = newCwd
+              }
+              if (currentDirRef.current !== newCwd) {
+                prevDirRef.current = currentDirRef.current
+                currentDirRef.current = newCwd
+              }
+            }}
             onClose={() => setSftpOpen(false)}
             onSendToTerminal={(cmd) => {
               if (sessionIdRef.current) {

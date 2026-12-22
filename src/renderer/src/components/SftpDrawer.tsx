@@ -7,6 +7,7 @@ import {
   Folder,
   FolderPlus,
   Home,
+  Link2,
   Pencil,
   RefreshCw,
   Terminal,
@@ -19,6 +20,9 @@ import type { SftpEntry, SftpTransferProgress } from '@shared/types'
 interface SftpDrawerProps {
   sessionId?: string
   connected: boolean
+  followPath?: string | null
+  followSignal?: number
+  onCwdChange?: (cwd: string, isInitialHome?: boolean) => void
   onClose: () => void
   onSendToTerminal: (cmd: string) => void
 }
@@ -41,6 +45,9 @@ function parentDir(p: string): string {
 export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   sessionId,
   connected,
+  followPath,
+  followSignal,
+  onCwdChange,
   onClose,
   onSendToTerminal
 }) => {
@@ -53,18 +60,22 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   const [progress, setProgress] = useState<SftpTransferProgress | null>(null)
   const [dragActive, setDragActive] = useState(false)
   const [filter, setFilter] = useState('')
+  const [followEnabled, setFollowEnabled] = useState(true)
 
-  const loadDir = async (targetDir?: string) => {
+  const loadDir = async (targetDir?: string, silentError = false) => {
     if (!sessionId || !connected) return
     setLoading(true)
-    setError(null)
+    if (!silentError) setError(null)
     try {
       const res = await window.sterm.sftp.list(sessionId, targetDir)
       setCwd(res.cwd)
       setPathInput(res.cwd)
       setEntries(res.entries)
+      onCwdChange?.(res.cwd, !targetDir)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (!silentError) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
       setLoading(false)
     }
@@ -72,10 +83,18 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
 
   useEffect(() => {
     if (sessionId && connected) {
-      void loadDir()
+      void loadDir(followEnabled && followPath ? followPath : undefined)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, connected])
+
+  // 当终端 cd 或发出 OSC 7 路径变化时，若开启「跟随终端」则自动同步 SFTP 目录
+  useEffect(() => {
+    if (!followEnabled || !followPath || !sessionId || !connected) return
+    if (followPath === cwd) return
+    void loadDir(followPath, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [followPath, followSignal, followEnabled])
 
   useEffect(() => {
     if (!sessionId) return
@@ -232,13 +251,27 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           <Folder className="w-3.5 h-3.5 text-amber-400" />
           <span>SFTP 文件传输</span>
         </div>
-        <button
-          onClick={onClose}
-          className="p-1 rounded hover:bg-surface-800 text-slate-400 hover:text-slate-200"
-          title="收起 SFTP 面板"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setFollowEnabled((v) => !v)}
+            className={`px-1.5 py-0.5 rounded text-[10px] flex items-center gap-1 ${
+              followEnabled
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'bg-surface-800 text-slate-400'
+            }`}
+            title="开启后，在终端 cd 切换目录时右侧 SFTP 自动跟随切换"
+          >
+            <Link2 className="w-3 h-3" />
+            <span>跟随终端</span>
+          </button>
+          <button
+            onClick={onClose}
+            className="p-1 rounded hover:bg-surface-800 text-slate-400 hover:text-slate-200"
+            title="收起 SFTP 面板"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* 路径栏 + 操作按钮 */}

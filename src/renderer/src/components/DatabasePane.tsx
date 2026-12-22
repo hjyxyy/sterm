@@ -1,16 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Code2,
   Database,
   Download,
   Eye,
+  FileCode2,
   FilePlus2,
   FolderPlus,
   KeyRound,
   Pencil,
   Play,
+  PlugZap,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -22,6 +25,7 @@ import {
   Trash2,
   X
 } from 'lucide-react'
+import type { SQLNamespace } from '@codemirror/lang-sql'
 import {
   DB_ENGINE_LABELS,
   type DbColumnInfo,
@@ -31,12 +35,19 @@ import {
 import { useAppStore, type OpenTab } from '../store/useAppStore'
 import { buildDeleteRowSql, buildInsertRowSql, buildUpdateRowSql } from '../utils/sqlCrud'
 import { CreateDatabaseModal, CreateTableModal, DesignTableModal } from './DbDesignerModals'
+import { SqlEditor } from './SqlEditor'
 
 interface DatabasePaneProps {
   tab: Extract<OpenTab, { kind: 'database' }>
 }
 
 type ViewMode = 'data' | 'structure' | 'sql'
+
+interface SqlQuerySheet {
+  id: string
+  title: string
+  sql: string
+}
 
 function buildSelectSql(
   engine: DbEngine,
@@ -85,12 +96,20 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
   const { workspace, updateTab } = useAppStore()
   const conn = workspace.databases.find((d) => d.id === tab.connectionId)
 
-  const [connecting, setConnecting] = useState(false)
+  const [connStatus, setConnStatus] = useState<'connecting' | 'connected' | 'error'>('connecting')
   const [connectedMsg, setConnectedMsg] = useState<string>('')
   const [selectedDb, setSelectedDb] = useState<string>('')
+  const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({})
   const [selectedTable, setSelectedTable] = useState<string>('')
-  const [tableFilter, setTableFilter] = useState('')
+  const [searchFilter, setSearchFilter] = useState('')
   const [viewMode, setViewMode] = useState<ViewMode>('sql')
+
+  // 多 SQL 查询页签（Navicat 风格：可开多个查询窗口）
+  const [querySheets, setQuerySheets] = useState<SqlQuerySheet[]>([
+    { id: 'q-1', title: '查询 1', sql: tab.sql || '' }
+  ])
+  const [activeSheetId, setActiveSheetId] = useState<string>('q-1')
+  const [selectedSqlText, setSelectedSqlText] = useState<string>('')
 
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(100)
@@ -99,13 +118,14 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
   const [result, setResult] = useState<DbQueryResult | null>(null)
 
   const [tableColumns, setTableColumns] = useState<DbColumnInfo[]>([])
+  const [columnsCache, setColumnsCache] = useState<Record<string, string[]>>({})
   const [tableDdl, setTableDdl] = useState<string>('')
 
   const [createDbOpen, setCreateDbOpen] = useState(false)
-  const [createTableOpen, setCreateTableOpen] = useState(false)
+  const [createTableDb, setCreateTableDb] = useState<string | null>(null)
   const [designModalOpen, setDesignModalOpen] = useState(false)
 
-  // 数据行内编辑状态：pendingEdits[rowIndex][colName] = newValue
+  // 数据行内编辑 & 勾选批量删除状态
   const [pendingEdits, setPendingEdits] = useState<Record<number, Record<string, unknown>>>({})
   const [editingCell, setEditingCell] = useState<{
     rowIdx: number
@@ -122,48 +142,94 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
   const [contextMenu, setContextMenu] = useState<{
     x: number
     y: number
+    dbName: string
     tableName: string
   } | null>(null)
 
   const pendingRowCount = Object.keys(pendingEdits).length
   const canEditData = viewMode === 'data' && Boolean(selectedTable) && conn?.engine !== 'redis'
-
   const databases = tab.schema?.databases || []
 
-  const currentDbObj = useMemo(
-    () => databases.find((d) => d.name === selectedDb) || databases[0] || null,
-    [databases, selectedDb]
+  const activeSheet = useMemo(
+    () => querySheets.find((q) => q.id === activeSheetId) || querySheets[0],
+    [querySheets, activeSheetId]
   )
 
-  const visibleTables = useMemo(() => {
-    const list = currentDbObj?.tables || []
-    const q = tableFilter.trim().toLowerCase()
-    if (!q) return list
-    return list.filter((t) => t.name.toLowerCase().includes(q))
-  }, [currentDbObj, tableFilter])
+  // 将外层 tab.sql（例如 AI 助手点击「填入 SQL 编辑器」）同步到当前激活查询页签
+  useEffect(() => {
+    if (!tab.sql) return
+    setQuerySheets((prev) =>
+      prev.map((q) => (q.id === activeSheetId ? { ...q, sql: tab.sql } : q))
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab.sql])
 
-  const loadSchema = async (preferDb?: string) => {
+  const updateActiveSheetSql = (nextSql: string) => {
+    setQuerySheets((prev) =>
+      prev.map((q) => (q.id === activeSheetId ? { ...q, sql: nextSql } : q))
+    )
+    updateTab(tab.id, (prev) => (prev.kind === 'database' ? { ...prev, sql: nextSql } : prev))
+  }
+
+  // 构建 CodeMirror SQL 自动补全 Schema（库 -> 表 -> 字段）
+  const sqlSchema = useMemo<SQLNamespace>(() => {
+    const ns: Record<string, Record<string, string[]>> = {}
+    for (const db of databases) {
+      const tblMap: Record<string, string[]> = {}
+      for (const t of db.tables) {
+        const key = `${db.name}.${t.name}`
+        tblMap[t.name] = columnsCache[key] || []
+      }
+      ns[db.name] = tblMap
+    }
+    return ns
+  }, [databases, columnsCache])
+
+  const switchDefaultDatabase = async (dbName: string) => {
+    setSelectedDb(dbName)
+    if (!conn || !dbName) return
+    if (conn.engine === 'mysql') {
+      const safe = dbName.replace(/`/g, '``')
+      void window.sterm.db.execute(conn.id, `USE \`${safe}\`;`).catch(() => {})
+    } else if (conn.engine === 'postgres') {
+      const safe = dbName.replace(/"/g, '""')
+      void window.sterm.db.execute(conn.id, `SET search_path TO "${safe}";`).catch(() => {})
+    }
+  }
+
+  const toggleExpandDb = (dbName: string) => {
+    void switchDefaultDatabase(dbName)
+    setExpandedDbs((prev) => ({ ...prev, [dbName]: !prev[dbName] }))
+  }
+
+  const loadSchema = async (preferDb?: string, forceReconnect = false) => {
     if (!conn) return
-    setConnecting(true)
+    setConnStatus('connecting')
     setError(null)
     try {
+      if (forceReconnect) {
+        await window.sterm.db.disconnect(conn.id)
+      }
       const res = await window.sterm.db.connect(conn.id)
       setConnectedMsg(res.message)
+      setConnStatus('connected')
       const schema = await window.sterm.db.schema(conn.id)
       updateTab(tab.id, (prev) => (prev.kind === 'database' ? { ...prev, schema } : prev))
+
       if (preferDb && schema.databases.some((d) => d.name === preferDb)) {
-        setSelectedDb(preferDb)
-      } else if (!selectedDb || !schema.databases.some((d) => d.name === selectedDb)) {
-        const defaultName =
-          (conn.database && schema.databases.find((d) => d.name === conn.database)?.name) ||
-          schema.databases[0]?.name ||
-          ''
-        setSelectedDb(defaultName)
+        void switchDefaultDatabase(preferDb)
+        setExpandedDbs((prev) => ({ ...prev, [preferDb]: true }))
+      } else if (!selectedDb && conn.database && schema.databases.some((d) => d.name === conn.database)) {
+        void switchDefaultDatabase(conn.database)
+        setExpandedDbs((prev) => ({ ...prev, [conn.database!]: true }))
+      } else if (schema.databases.length === 1) {
+        const only = schema.databases[0].name
+        void switchDefaultDatabase(only)
+        setExpandedDbs((prev) => ({ ...prev, [only]: true }))
       }
     } catch (err) {
+      setConnStatus('error')
       setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setConnecting(false)
     }
   }
 
@@ -192,8 +258,14 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     }
   }
 
-  const openTableData = async (tableName: string, targetPage = 1, targetPageSize = pageSize) => {
-    if (!conn || !currentDbObj) return
+  const openTableData = async (
+    dbName: string,
+    tableName: string,
+    targetPage = 1,
+    targetPageSize = pageSize
+  ) => {
+    if (!conn) return
+    setSelectedDb(dbName)
     setSelectedTable(tableName)
     setPage(targetPage)
     setViewMode('data')
@@ -202,21 +274,90 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     setSelectedRows(new Set())
     const sql = buildSelectSql(
       conn.engine,
-      currentDbObj.name,
+      dbName,
       tableName,
       targetPageSize,
       (targetPage - 1) * targetPageSize
     )
-    updateTab(tab.id, (prev) => (prev.kind === 'database' ? { ...prev, sql } : prev))
     await Promise.all([
       runSqlText(sql),
       conn.engine !== 'redis'
         ? window.sterm.db
-            .tableColumns(conn.id, currentDbObj.name, tableName)
-            .then((cols) => setTableColumns(cols))
+            .tableColumns(conn.id, dbName, tableName)
+            .then((cols) => {
+              setTableColumns(cols)
+              setColumnsCache((prev) => ({
+                ...prev,
+                [`${dbName}.${tableName}`]: cols.map((c) => c.name)
+              }))
+            })
             .catch(() => {})
         : Promise.resolve()
     ])
+  }
+
+  const loadTableMetadata = async (dbName: string, tableName: string) => {
+    if (!conn) return
+    setSelectedDb(dbName)
+    setSelectedTable(tableName)
+    setError(null)
+    try {
+      const [cols, ddl] = await Promise.all([
+        window.sterm.db.tableColumns(conn.id, dbName, tableName),
+        window.sterm.db.tableDdl(conn.id, dbName, tableName)
+      ])
+      setTableColumns(cols)
+      setColumnsCache((prev) => ({
+        ...prev,
+        [`${dbName}.${tableName}`]: cols.map((c) => c.name)
+      }))
+      setTableDdl(ddl)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleOpenStructure = async (dbName: string, tableName: string, openDesigner = false) => {
+    await loadTableMetadata(dbName, tableName)
+    if (openDesigner) {
+      setDesignModalOpen(true)
+    } else {
+      setViewMode('structure')
+    }
+  }
+
+  const handlePreviewDdl = async (dbName: string, tableName: string) => {
+    if (!conn) return
+    setSelectedDb(dbName)
+    setSelectedTable(tableName)
+    try {
+      const ddl = await window.sterm.db.tableDdl(conn.id, dbName, tableName)
+      setTableDdl(ddl)
+      updateActiveSheetSql(ddl || '-- 无 DDL 信息')
+      setViewMode('sql')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const openNewQuerySheet = (dbName?: string, initialSql = '') => {
+    const targetDb = dbName || selectedDb
+    if (targetDb) void switchDefaultDatabase(targetDb)
+    const idx = querySheets.length + 1
+    const id = `q-${Date.now()}`
+    const title = targetDb ? `${targetDb} · 查询 ${idx}` : `查询 ${idx}`
+    setQuerySheets((prev) => [...prev, { id, title, sql: initialSql }])
+    setActiveSheetId(id)
+    setViewMode('sql')
+  }
+
+  const closeQuerySheet = (id: string) => {
+    if (querySheets.length <= 1) return
+    const next = querySheets.filter((q) => q.id !== id)
+    setQuerySheets(next)
+    if (activeSheetId === id) {
+      setActiveSheetId(next[next.length - 1].id)
+    }
   }
 
   const commitCellEdit = (rowIdx: number, col: string, nextVal: unknown) => {
@@ -224,7 +365,10 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     setPendingEdits((prev) => {
       const next = { ...prev }
       const rowChanges = { ...(next[rowIdx] || {}) }
-      if (nextVal === origVal || (origVal !== null && origVal !== undefined && String(origVal) === String(nextVal))) {
+      if (
+        nextVal === origVal ||
+        (origVal !== null && origVal !== undefined && String(origVal) === String(nextVal))
+      ) {
         delete rowChanges[col]
       } else {
         rowChanges[col] = nextVal
@@ -240,7 +384,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
   }
 
   const handleSaveEdits = async () => {
-    if (!conn || !currentDbObj || !selectedTable || !result) return
+    if (!conn || !selectedDb || !selectedTable || !result) return
     const entries = Object.entries(pendingEdits)
     if (entries.length === 0) return
     setSavingEdits(true)
@@ -253,7 +397,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
         if (!origRow) continue
         const sql = buildUpdateRowSql(
           conn.engine,
-          currentDbObj.name,
+          selectedDb,
           selectedTable,
           origRow,
           changes,
@@ -269,7 +413,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
       }
       setPendingEdits({})
       setEditingCell(null)
-      await openTableData(selectedTable, page)
+      await openTableData(selectedDb, selectedTable, page)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -296,7 +440,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
   }
 
   const handleBatchDeleteRows = async () => {
-    if (!conn || !currentDbObj || !selectedTable || !result || selectedRows.size === 0) return
+    if (!conn || !selectedDb || !selectedTable || !result || selectedRows.size === 0) return
     const indices = Array.from(selectedRows).sort((a, b) => a - b)
     if (!confirm(`确定批量删除选中的 ${indices.length} 行数据吗？此操作不可撤销。`)) {
       return
@@ -311,7 +455,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
         if (!origRow) continue
         const sql = buildDeleteRowSql(
           conn.engine,
-          currentDbObj.name,
+          selectedDb,
           selectedTable,
           origRow,
           tableColumns
@@ -325,7 +469,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
         return
       }
       setSelectedRows(new Set())
-      await openTableData(selectedTable, page)
+      await openTableData(selectedDb, selectedTable, page)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -335,9 +479,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
 
   const openInsertModal = () => {
     const cols =
-      tableColumns.length > 0
-        ? tableColumns.map((c) => c.name)
-        : result?.columns || []
+      tableColumns.length > 0 ? tableColumns.map((c) => c.name) : result?.columns || []
     const draft: Record<string, { value: string; isNull: boolean }> = {}
     for (const c of cols) {
       draft[c] = { value: '', isNull: false }
@@ -348,7 +490,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
 
   const handleInsertRow = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!conn || !currentDbObj || !selectedTable) return
+    if (!conn || !selectedDb || !selectedTable) return
     const payload: Record<string, unknown> = {}
     for (const [col, item] of Object.entries(insertDraft)) {
       if (item.isNull) {
@@ -364,10 +506,10 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     setSavingEdits(true)
     setError(null)
     try {
-      const sql = buildInsertRowSql(conn.engine, currentDbObj.name, selectedTable, payload)
+      const sql = buildInsertRowSql(conn.engine, selectedDb, selectedTable, payload)
       await window.sterm.db.execute(conn.id, sql)
       setInsertModalOpen(false)
-      await openTableData(selectedTable, page)
+      await openTableData(selectedDb, selectedTable, page)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -375,55 +517,19 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     }
   }
 
-  const loadTableMetadata = async (tableName: string) => {
-    if (!conn || !currentDbObj) return
-    setSelectedTable(tableName)
-    setError(null)
-    try {
-      const [cols, ddl] = await Promise.all([
-        window.sterm.db.tableColumns(conn.id, currentDbObj.name, tableName),
-        window.sterm.db.tableDdl(conn.id, currentDbObj.name, tableName)
-      ])
-      setTableColumns(cols)
-      setTableDdl(ddl)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  const handleOpenStructure = async (tableName: string, openDesigner = false) => {
-    await loadTableMetadata(tableName)
-    if (openDesigner) {
-      setDesignModalOpen(true)
-    } else {
-      setViewMode('structure')
-    }
-  }
-
-  const handlePreviewDdl = async (tableName: string) => {
-    if (!conn || !currentDbObj) return
-    setSelectedTable(tableName)
-    try {
-      const ddl = await window.sterm.db.tableDdl(conn.id, currentDbObj.name, tableName)
-      setTableDdl(ddl)
-      updateTab(tab.id, (prev) =>
-        prev.kind === 'database' ? { ...prev, sql: ddl || '-- 无 DDL 信息' } : prev
-      )
-      setViewMode('sql')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  const handleDangerAction = async (action: 'truncate' | 'drop', tableName: string) => {
-    if (!conn || !currentDbObj) return
+  const handleDangerAction = async (
+    action: 'truncate' | 'drop',
+    dbName: string,
+    tableName: string
+  ) => {
+    if (!conn) return
     const label = action === 'truncate' ? '清空表数据' : '永久删除表'
-    if (!confirm(`确认要对「${currentDbObj.name}.${tableName}」执行【${label}】吗？此操作不可恢复！`)) {
+    if (!confirm(`确认要对「${dbName}.${tableName}」执行【${label}】吗？此操作不可恢复！`)) {
       return
     }
-    const sql = buildDangerTableSql(conn.engine, action, currentDbObj.name, tableName)
+    const sql = buildDangerTableSql(conn.engine, action, dbName, tableName)
     await runSqlText(sql)
-    await loadSchema(currentDbObj.name)
+    await loadSchema(dbName)
     if (action === 'drop' && selectedTable === tableName) {
       setSelectedTable('')
     }
@@ -467,6 +573,8 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
     )
   }
 
+  const queryText = searchFilter.trim().toLowerCase()
+
   const renderResultTable = () => (
     <div className="flex-1 flex flex-col min-h-0">
       <div className="h-8 px-3 bg-surface-900/60 border-b border-surface-800 flex items-center justify-between text-[11px] text-slate-400 shrink-0">
@@ -474,13 +582,13 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           <span>
             {result
               ? `${result.message || '执行完成'} · 耗时 ${result.executionTimeMs} ms`
-              : '双击左侧表名直接查看数据，或在 SQL 控制台运行查询'}
+              : '双击左侧表名直接查看数据，或在上方 SQL 查询中运行语句'}
           </span>
-          {viewMode === 'data' && selectedTable && (
+          {viewMode === 'data' && selectedTable && selectedDb && (
             <div className="flex items-center gap-1.5">
               <button
                 disabled={page <= 1 || running}
-                onClick={() => void openTableData(selectedTable, page - 1)}
+                onClick={() => void openTableData(selectedDb, selectedTable, page - 1)}
                 className="px-1.5 py-0.5 rounded bg-surface-800 hover:bg-surface-700 disabled:opacity-40 text-slate-200 flex items-center"
               >
                 <ChevronLeft className="w-3 h-3" />
@@ -488,7 +596,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
               <span className="text-slate-300">第 {page} 页</span>
               <button
                 disabled={running || (result ? result.rows.length < pageSize : false)}
-                onClick={() => void openTableData(selectedTable, page + 1)}
+                onClick={() => void openTableData(selectedDb, selectedTable, page + 1)}
                 className="px-1.5 py-0.5 rounded bg-surface-800 hover:bg-surface-700 disabled:opacity-40 text-slate-200 flex items-center"
               >
                 <ChevronRight className="w-3 h-3" />
@@ -498,7 +606,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                 onChange={(e) => {
                   const nextSize = Number(e.target.value)
                   setPageSize(nextSize)
-                  void openTableData(selectedTable, 1, nextSize)
+                  void openTableData(selectedDb, selectedTable, 1, nextSize)
                 }}
                 className="bg-surface-950 border border-surface-700 rounded px-1 py-0.5 text-[11px] text-slate-200"
               >
@@ -676,6 +784,22 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
       {/* 顶部工具条 */}
       <div className="h-9 px-3 bg-surface-900/90 border-b border-surface-800 flex items-center justify-between text-xs shrink-0">
         <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              connStatus === 'connected'
+                ? 'bg-emerald-400'
+                : connStatus === 'connecting'
+                  ? 'bg-amber-400 animate-pulse'
+                  : 'bg-red-400'
+            }`}
+            title={
+              connStatus === 'connected'
+                ? '已连接'
+                : connStatus === 'connecting'
+                  ? '连接中...'
+                  : '连接断开/失败'
+            }
+          />
           <Database className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span className="font-medium text-slate-100">{DB_ENGINE_LABELS[conn.engine]}</span>
           <span className="font-mono text-slate-400 truncate">
@@ -688,7 +812,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
             </span>
           )}
           {connectedMsg && (
-            <span className="text-[11px] text-slate-500 truncate hidden xl:inline">
+            <span className="text-[11px] text-slate-500 truncate hidden 2xl:inline">
               · {connectedMsg}
             </span>
           )}
@@ -697,6 +821,15 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
         <div className="flex items-center gap-1.5 shrink-0">
           {/* 视图切换 */}
           <div className="flex rounded-md bg-surface-950 p-0.5 border border-surface-800 mr-1">
+            <button
+              onClick={() => setViewMode('sql')}
+              className={`px-2 py-0.5 rounded text-[11px] flex items-center gap-1 ${
+                viewMode === 'sql' ? 'bg-accent-600 text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <TerminalSquare className="w-3 h-3" />
+              SQL 查询
+            </button>
             <button
               onClick={() => setViewMode('data')}
               className={`px-2 py-0.5 rounded text-[11px] flex items-center gap-1 ${
@@ -709,7 +842,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
             <button
               onClick={() => {
                 setViewMode('structure')
-                if (selectedTable) void loadTableMetadata(selectedTable)
+                if (selectedDb && selectedTable) void loadTableMetadata(selectedDb, selectedTable)
               }}
               className={`px-2 py-0.5 rounded text-[11px] flex items-center gap-1 ${
                 viewMode === 'structure'
@@ -720,138 +853,211 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
               <Table2 className="w-3 h-3" />
               结构
             </button>
-            <button
-              onClick={() => setViewMode('sql')}
-              className={`px-2 py-0.5 rounded text-[11px] flex items-center gap-1 ${
-                viewMode === 'sql' ? 'bg-accent-600 text-white' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <TerminalSquare className="w-3 h-3" />
-              SQL
-            </button>
           </div>
 
           <button
-            onClick={() => void loadSchema(currentDbObj?.name)}
-            disabled={connecting}
-            className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-slate-300 flex items-center gap-1 disabled:opacity-50"
+            onClick={() => openNewQuerySheet()}
+            className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-emerald-300 flex items-center gap-1"
+            title="新建一个 SQL 查询编辑器标签"
           >
-            <RefreshCw className={`w-3 h-3 ${connecting ? 'animate-spin' : ''}`} />
-            <span>刷新</span>
+            <FileCode2 className="w-3 h-3" />
+            <span>新建查询</span>
           </button>
 
-          {viewMode === 'sql' && (
-            <button
-              onClick={() => void runSqlText(tab.sql)}
-              disabled={running}
-              className="px-2.5 py-1 rounded bg-accent-600 hover:bg-accent-500 text-white font-medium flex items-center gap-1 disabled:opacity-50"
-            >
-              <Play className="w-3 h-3" />
-              <span>{running ? '执行中...' : '运行 (⌘/Ctrl+Enter)'}</span>
-            </button>
-          )}
+          <button
+            onClick={() => void loadSchema(selectedDb, true)}
+            disabled={connStatus === 'connecting'}
+            className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-slate-200 flex items-center gap-1 disabled:opacity-50"
+            title="断开并重新建立数据库连接"
+          >
+            <PlugZap className={`w-3 h-3 text-amber-400 ${connStatus === 'connecting' ? 'animate-pulse' : ''}`} />
+            <span>重连</span>
+          </button>
+
+          <button
+            onClick={() => void loadSchema(selectedDb, false)}
+            disabled={connStatus === 'connecting'}
+            className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-slate-300 flex items-center gap-1 disabled:opacity-50"
+            title="刷新库表列表"
+          >
+            <RefreshCw className={`w-3 h-3 ${connStatus === 'connecting' ? 'animate-spin' : ''}`} />
+            <span>刷新</span>
+          </button>
         </div>
       </div>
 
-      {/* 主体：左侧选库+表列表 + 右侧工作区 */}
+      {/* 主体：左侧 Navicat 平铺折叠数据库树 + 右侧工作区 */}
       <div className="flex-1 flex min-h-0">
-        <div className="w-60 shrink-0 border-r border-surface-800 bg-surface-900/50 flex flex-col min-h-0">
-          {/* 数据库选择器 & 新建库/表 */}
+        <div className="w-64 shrink-0 border-r border-surface-800 bg-surface-900/50 flex flex-col min-h-0">
+          {/* 顶部新建库 + 搜索 */}
           <div className="p-2 border-b border-surface-800 space-y-2">
-            <div className="flex items-center gap-1">
-              <select
-                value={currentDbObj?.name || ''}
-                onChange={(e) => {
-                  setSelectedDb(e.target.value)
-                  setSelectedTable('')
-                }}
-                className="flex-1 min-w-0 bg-surface-950 border border-surface-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-accent-500"
-              >
-                {databases.length === 0 && <option value="">无可用数据库</option>}
-                {databases.map((db) => (
-                  <option key={db.name} value={db.name}>
-                    {db.name} ({db.tables.length})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {conn.engine !== 'redis' && (
-              <div className="grid grid-cols-2 gap-1.5">
-                {conn.engine !== 'sqlite' && (
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-[11px] font-semibold text-slate-300">
+                数据库 ({databases.length})
+              </span>
+              <div className="flex items-center gap-1">
+                {conn.engine !== 'redis' && conn.engine !== 'sqlite' && (
                   <button
                     onClick={() => setCreateDbOpen(true)}
-                    className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center justify-center gap-1"
+                    className="px-2 py-0.5 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
                     title="新建数据库"
                   >
                     <FolderPlus className="w-3 h-3 text-amber-400" />
                     <span>新建库</span>
                   </button>
                 )}
-                <button
-                  disabled={!currentDbObj}
-                  onClick={() => setCreateTableOpen(true)}
-                  className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center justify-center gap-1 disabled:opacity-40"
-                  title="在当前库下新建数据表"
-                >
-                  <FilePlus2 className="w-3 h-3 text-blue-400" />
-                  <span>新建表</span>
-                </button>
+                {conn.engine !== 'redis' && selectedDb && (
+                  <button
+                    onClick={() => setCreateTableDb(selectedDb)}
+                    className="px-2 py-0.5 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
+                    title={`在 ${selectedDb} 下新建表`}
+                  >
+                    <FilePlus2 className="w-3 h-3 text-blue-400" />
+                    <span>新建表</span>
+                  </button>
+                )}
               </div>
-            )}
+            </div>
 
             <div className="relative">
               <Search className="w-3 h-3 text-slate-500 absolute left-2 top-2" />
               <input
-                value={tableFilter}
-                onChange={(e) => setTableFilter(e.target.value)}
-                placeholder="筛选当前库表名..."
+                value={searchFilter}
+                onChange={(e) => setSearchFilter(e.target.value)}
+                placeholder="筛选数据库或已展开的表..."
                 className="w-full bg-surface-950 border border-surface-700 rounded-md pl-7 pr-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-accent-500"
               />
             </div>
           </div>
 
-          {/* 仅展示当前选中数据库的表 */}
+          {/* 平铺数据库列表，点击某个数据库后再展开显示它的表 */}
           <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-            {visibleTables.length === 0 ? (
-              <div className="text-[11px] text-slate-500 px-2 py-4 text-center">
-                {connecting ? '正在加载表列表...' : '当前库下暂无表，可点击上方「新建表」'}
+            {databases.length === 0 ? (
+              <div className="text-[11px] text-slate-500 px-2 py-6 text-center">
+                {connStatus === 'connecting' ? '正在连接并加载数据库...' : '暂无可用数据库，可点击上方「重连」'}
               </div>
             ) : (
-              visibleTables.map((t) => {
-                const active = t.name === selectedTable
+              databases.map((db) => {
+                const isExpanded = Boolean(expandedDbs[db.name])
+                const isSelectedDb = db.name === selectedDb
+                const matchedTables = queryText
+                  ? db.tables.filter((t) => t.name.toLowerCase().includes(queryText))
+                  : db.tables
+                const dbNameMatches = !queryText || db.name.toLowerCase().includes(queryText)
+
+                if (queryText && !dbNameMatches && matchedTables.length === 0) {
+                  return null
+                }
+
                 return (
-                  <div
-                    key={t.name}
-                    onClick={() => setSelectedTable(t.name)}
-                    onDoubleClick={() => void openTableData(t.name, 1)}
-                    onContextMenu={(e) => {
-                      e.preventDefault()
-                      setSelectedTable(t.name)
-                      setContextMenu({ x: e.clientX, y: e.clientY, tableName: t.name })
-                    }}
-                    className={`group flex items-center justify-between px-2 py-1.5 rounded text-xs cursor-pointer select-none ${
-                      active
-                        ? 'bg-accent-600/20 text-white border border-accent-500/30'
-                        : 'text-slate-300 hover:bg-surface-800 hover:text-white'
-                    }`}
-                    title="双击直接查看数据 · 右键编辑/预览结构"
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {t.type === 'keyspace' ? (
-                        <KeyRound className="w-3 h-3 text-amber-400 shrink-0" />
-                      ) : (
-                        <Table2 className="w-3 h-3 text-blue-400 shrink-0" />
-                      )}
-                      <span className="truncate font-mono text-[11px]">{t.name}</span>
+                  <div key={db.name}>
+                    <div
+                      onClick={() => toggleExpandDb(db.name)}
+                      className={`group flex items-center justify-between px-1.5 py-1.5 rounded-md cursor-pointer select-none transition-colors ${
+                        isSelectedDb
+                          ? 'bg-surface-800 text-white'
+                          : 'text-slate-200 hover:bg-surface-800/60'
+                      }`}
+                      title={`点击展开/折叠 ${db.name} (${db.tables.length} 张表)`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                        <Database
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            isExpanded || isSelectedDb ? 'text-amber-400' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="text-xs font-medium truncate">{db.name}</span>
+                        <span className="text-[10px] text-slate-500 shrink-0">
+                          ({db.tables.length})
+                        </span>
+                      </div>
+
+                      <div
+                        className="hidden group-hover:flex items-center gap-0.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {conn.engine !== 'redis' && (
+                          <button
+                            onClick={() => {
+                              void switchDefaultDatabase(db.name)
+                              setCreateTableDb(db.name)
+                            }}
+                            className="p-1 rounded hover:bg-surface-700 text-blue-400"
+                            title={`在 ${db.name} 下新建表`}
+                          >
+                            <FilePlus2 className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          onClick={() => openNewQuerySheet(db.name)}
+                          className="p-1 rounded hover:bg-surface-700 text-emerald-400"
+                          title={`在 ${db.name} 下新建 SQL 查询`}
+                        >
+                          <FileCode2 className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
+
+                    {/* 仅当选中并展开该数据库时才展示其下的表 */}
+                    {isExpanded && (
+                      <div className="pl-4 mt-0.5 space-y-0.5">
+                        {matchedTables.length === 0 ? (
+                          <div className="text-[10px] text-slate-500 px-2 py-1">
+                            {db.tables.length === 0 ? '空库（可新建表）' : '无匹配表'}
+                          </div>
+                        ) : (
+                          matchedTables.map((t) => {
+                            const active = isSelectedDb && t.name === selectedTable
+                            return (
+                              <div
+                                key={`${db.name}.${t.name}`}
+                                onClick={() => {
+                                  setSelectedDb(db.name)
+                                  setSelectedTable(t.name)
+                                }}
+                                onDoubleClick={() => void openTableData(db.name, t.name, 1)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault()
+                                  setSelectedDb(db.name)
+                                  setSelectedTable(t.name)
+                                  setContextMenu({
+                                    x: e.clientX,
+                                    y: e.clientY,
+                                    dbName: db.name,
+                                    tableName: t.name
+                                  })
+                                }}
+                                className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs cursor-pointer select-none ${
+                                  active
+                                    ? 'bg-accent-600/20 text-white border border-accent-500/30'
+                                    : 'text-slate-300 hover:bg-surface-800 hover:text-white'
+                                }`}
+                                title="双击直接查看数据 · 右键编辑/预览结构"
+                              >
+                                {t.type === 'keyspace' ? (
+                                  <KeyRound className="w-3 h-3 text-amber-400 shrink-0" />
+                                ) : (
+                                  <Table2 className="w-3 h-3 text-blue-400 shrink-0" />
+                                )}
+                                <span className="truncate font-mono text-[11px]">{t.name}</span>
+                              </div>
+                            )
+                          })
+                        )}
+                      </div>
+                    )}
                   </div>
                 )
               })
             )}
           </div>
           <div className="px-2.5 py-1.5 border-t border-surface-800 text-[10px] text-slate-500">
-            双击看数据 · 右键设计表/DDL
+            点击库展开表 · 双击表看数据 · 右键设计表
           </div>
         </div>
 
@@ -869,7 +1075,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                 <div className="flex items-center gap-2 min-w-0">
                   <Table2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />
                   <span className="font-mono text-slate-200 truncate">
-                    {currentDbObj?.name}.{selectedTable || '(未选表)'}
+                    {selectedDb}.{selectedTable || '(未选表)'}
                   </span>
                   {canEditData && (
                     <span className="text-[10px] text-slate-500 hidden lg:inline">
@@ -877,7 +1083,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                     </span>
                   )}
                 </div>
-                {selectedTable && (
+                {selectedTable && selectedDb && (
                   <div className="flex items-center gap-1.5 shrink-0">
                     {pendingRowCount > 0 && (
                       <>
@@ -887,7 +1093,9 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                           className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 disabled:opacity-50"
                         >
                           <Save className="w-3 h-3" />
-                          <span>{savingEdits ? '保存中...' : `保存修改 (${pendingRowCount} 行)`}</span>
+                          <span>
+                            {savingEdits ? '保存中...' : `保存修改 (${pendingRowCount} 行)`}
+                          </span>
                         </button>
                         <button
                           onClick={() => {
@@ -921,14 +1129,14 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                       </button>
                     )}
                     <button
-                      onClick={() => void handleOpenStructure(selectedTable, true)}
+                      onClick={() => void handleOpenStructure(selectedDb, selectedTable, true)}
                       className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
                     >
                       <Pencil className="w-3 h-3" />
                       设计表
                     </button>
                     <button
-                      onClick={() => void openTableData(selectedTable, page)}
+                      onClick={() => void openTableData(selectedDb, selectedTable, page)}
                       className="px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[11px] text-slate-200 flex items-center gap-1"
                     >
                       <RefreshCw className="w-3 h-3" />
@@ -945,19 +1153,19 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
             <div className="flex-1 flex flex-col min-h-0">
               <div className="h-9 px-3 bg-surface-900/40 border-b border-surface-800 flex items-center justify-between text-xs shrink-0">
                 <span className="font-mono text-slate-200">
-                  表结构：{currentDbObj?.name}.{selectedTable || '(请先选择表)'}
+                  表结构：{selectedDb}.{selectedTable || '(请先选择表)'}
                 </span>
-                {selectedTable && (
+                {selectedDb && selectedTable && (
                   <div className="flex items-center gap-1.5">
                     <button
-                      onClick={() => void handleOpenStructure(selectedTable, true)}
+                      onClick={() => void handleOpenStructure(selectedDb, selectedTable, true)}
                       className="px-2.5 py-1 rounded bg-accent-600 hover:bg-accent-500 text-white text-[11px] flex items-center gap-1"
                     >
                       <Pencil className="w-3 h-3" />
                       编辑字段 (ALTER)
                     </button>
                     <button
-                      onClick={() => void openTableData(selectedTable, 1)}
+                      onClick={() => void openTableData(selectedDb, selectedTable, 1)}
                       className="px-2.5 py-1 rounded bg-surface-800 hover:bg-surface-700 text-slate-200 text-[11px] flex items-center gap-1"
                     >
                       <Eye className="w-3 h-3" />
@@ -1020,7 +1228,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
                   </>
                 ) : (
                   <div className="h-full flex items-center justify-center text-xs text-slate-500">
-                    在左侧右键点击任意表选择「设计表 / 预览结构」即可查看
+                    在左侧展开数据库并右键点击任意表选择「预览表结构」或「设计表」即可查看
                   </div>
                 )}
               </div>
@@ -1029,26 +1237,84 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
 
           {viewMode === 'sql' && (
             <>
-              <div className="h-44 border-b border-surface-800 flex flex-col shrink-0">
-                <textarea
-                  value={tab.sql}
-                  onChange={(e) =>
-                    updateTab(tab.id, (prev) =>
-                      prev.kind === 'database' ? { ...prev, sql: e.target.value } : prev
+              {/* 多 SQL 查询页签栏 + 运行控制条 */}
+              <div className="h-9 px-2 bg-surface-900/60 border-b border-surface-800 flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-1 overflow-x-auto min-w-0">
+                  {querySheets.map((sheet) => {
+                    const isAct = sheet.id === activeSheet.id
+                    return (
+                      <div
+                        key={sheet.id}
+                        onClick={() => setActiveSheetId(sheet.id)}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs cursor-pointer shrink-0 ${
+                          isAct
+                            ? 'bg-surface-800 text-white border border-surface-700'
+                            : 'text-slate-400 hover:bg-surface-800/50 hover:text-slate-200'
+                        }`}
+                      >
+                        <FileCode2 className="w-3 h-3 text-emerald-400" />
+                        <span>{sheet.title}</span>
+                        {querySheets.length > 1 && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              closeQuerySheet(sheet.id)
+                            }}
+                            className="p-0.5 rounded hover:bg-surface-700 text-slate-400 hover:text-white"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        )}
+                      </div>
                     )
-                  }
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                      e.preventDefault()
-                      void runSqlText(tab.sql)
-                    }
-                  }}
+                  })}
+                  <button
+                    onClick={() => openNewQuerySheet()}
+                    className="p-1 rounded hover:bg-surface-800 text-slate-400 hover:text-white shrink-0"
+                    title="新建 SQL 查询页签"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0 text-xs">
+                  {selectedDb && (
+                    <span className="px-2 py-0.5 rounded bg-surface-800 text-[11px] text-amber-300 font-mono">
+                      当前库: {selectedDb}
+                    </span>
+                  )}
+                  <button
+                    onClick={() => void runSqlText(selectedSqlText || activeSheet.sql)}
+                    disabled={running || !(selectedSqlText || activeSheet.sql).trim()}
+                    className="px-2.5 py-1 rounded bg-accent-600 hover:bg-accent-500 text-white font-medium flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>
+                      {running
+                        ? '执行中...'
+                        : selectedSqlText
+                          ? '运行选中 (⌘/Ctrl+Enter)'
+                          : '运行 SQL (⌘/Ctrl+Enter)'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* CodeMirror 6 专业 SQL 编辑器（语法高亮 + 关键字/表名/字段自动补全） */}
+              <div className="h-56 border-b border-surface-800 shrink-0">
+                <SqlEditor
+                  value={activeSheet.sql}
+                  onChange={updateActiveSheetSql}
+                  onRun={(sqlToRun) => void runSqlText(sqlToRun)}
+                  onSelectionTextChange={setSelectedSqlText}
+                  engine={conn.engine}
+                  defaultSchema={selectedDb || undefined}
+                  schema={sqlSchema}
                   placeholder={
                     conn.engine === 'redis'
-                      ? '输入 Redis 命令，例如: KEYS * 或 GET user:1001'
-                      : '输入 SQL 语句，按 Cmd/Ctrl + Enter 执行...'
+                      ? '输入 Redis 命令，例如: KEYS * 或 GET user:1001（⌘/Ctrl + Enter 运行）'
+                      : '输入 SQL 语句（自动高亮关键字并提示当前库表名/字段，支持选中部分执行，⌘/Ctrl + Enter 运行）...'
                   }
-                  className="flex-1 w-full bg-surface-950 p-3 font-mono text-xs text-slate-100 resize-none focus:outline-none"
                 />
               </div>
               {renderResultTable()}
@@ -1058,7 +1324,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
       </div>
 
       {/* 表右键菜单 */}
-      {contextMenu && currentDbObj && (
+      {contextMenu && (
         <div
           style={{ left: contextMenu.x, top: contextMenu.y }}
           className="fixed z-50 w-48 py-1 rounded-lg bg-surface-900 border border-surface-700 shadow-2xl text-xs text-slate-200"
@@ -1066,9 +1332,9 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
         >
           <button
             onClick={() => {
-              const tbl = contextMenu.tableName
+              const { dbName, tableName } = contextMenu
               setContextMenu(null)
-              void openTableData(tbl, 1)
+              void openTableData(dbName, tableName, 1)
             }}
             className="w-full px-3 py-1.5 text-left hover:bg-surface-800 flex items-center gap-2"
           >
@@ -1080,9 +1346,9 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
             <>
               <button
                 onClick={() => {
-                  const tbl = contextMenu.tableName
+                  const { dbName, tableName } = contextMenu
                   setContextMenu(null)
-                  void handleOpenStructure(tbl, false)
+                  void handleOpenStructure(dbName, tableName, false)
                 }}
                 className="w-full px-3 py-1.5 text-left hover:bg-surface-800 flex items-center gap-2"
               >
@@ -1091,9 +1357,9 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
               </button>
               <button
                 onClick={() => {
-                  const tbl = contextMenu.tableName
+                  const { dbName, tableName } = contextMenu
                   setContextMenu(null)
-                  void handleOpenStructure(tbl, true)
+                  void handleOpenStructure(dbName, tableName, true)
                 }}
                 className="w-full px-3 py-1.5 text-left hover:bg-surface-800 flex items-center gap-2"
               >
@@ -1102,9 +1368,9 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
               </button>
               <button
                 onClick={() => {
-                  const tbl = contextMenu.tableName
+                  const { dbName, tableName } = contextMenu
                   setContextMenu(null)
-                  void handlePreviewDdl(tbl)
+                  void handlePreviewDdl(dbName, tableName)
                 }}
                 className="w-full px-3 py-1.5 text-left hover:bg-surface-800 flex items-center gap-2"
               >
@@ -1116,15 +1382,15 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
 
           <button
             onClick={() => {
-              const sql = buildSelectSql(conn.engine, currentDbObj.name, contextMenu.tableName)
-              updateTab(tab.id, (prev) => (prev.kind === 'database' ? { ...prev, sql } : prev))
-              setViewMode('sql')
+              const { dbName, tableName } = contextMenu
+              const sql = buildSelectSql(conn.engine, dbName, tableName)
+              openNewQuerySheet(dbName, sql)
               setContextMenu(null)
             }}
             className="w-full px-3 py-1.5 text-left hover:bg-surface-800 flex items-center gap-2"
           >
             <TerminalSquare className="w-3.5 h-3.5 text-slate-400" />
-            <span>发送到 SQL 编辑器</span>
+            <span>在新查询中打开 SQL</span>
           </button>
 
           {conn.engine !== 'redis' && (
@@ -1132,9 +1398,9 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
               <div className="my-1 border-t border-surface-800" />
               <button
                 onClick={() => {
-                  const tbl = contextMenu.tableName
+                  const { dbName, tableName } = contextMenu
                   setContextMenu(null)
-                  void handleDangerAction('truncate', tbl)
+                  void handleDangerAction('truncate', dbName, tableName)
                 }}
                 className="w-full px-3 py-1.5 text-left hover:bg-amber-500/15 text-amber-300 flex items-center gap-2"
               >
@@ -1143,9 +1409,9 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
               </button>
               <button
                 onClick={() => {
-                  const tbl = contextMenu.tableName
+                  const { dbName, tableName } = contextMenu
                   setContextMenu(null)
-                  void handleDangerAction('drop', tbl)
+                  void handleDangerAction('drop', dbName, tableName)
                 }}
                 className="w-full px-3 py-1.5 text-left hover:bg-red-500/20 text-red-400 flex items-center gap-2"
               >
@@ -1167,32 +1433,34 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
         />
       )}
 
-      {createTableOpen && currentDbObj && (
+      {createTableDb && (
         <CreateTableModal
           connectionId={conn.id}
           engine={conn.engine}
-          database={currentDbObj.name}
-          onClose={() => setCreateTableOpen(false)}
+          database={createTableDb}
+          onClose={() => setCreateTableDb(null)}
           onCreated={(tbl) => {
-            void loadSchema(currentDbObj.name).then(() => openTableData(tbl, 1))
+            const db = createTableDb
+            setCreateTableDb(null)
+            void loadSchema(db).then(() => openTableData(db, tbl, 1))
           }}
         />
       )}
 
-      {designModalOpen && currentDbObj && selectedTable && (
+      {designModalOpen && selectedDb && selectedTable && (
         <DesignTableModal
           connectionId={conn.id}
           engine={conn.engine}
-          database={currentDbObj.name}
+          database={selectedDb}
           table={selectedTable}
           columns={tableColumns}
           ddl={tableDdl}
           onClose={() => setDesignModalOpen(false)}
-          onChanged={() => void loadTableMetadata(selectedTable)}
+          onChanged={() => void loadTableMetadata(selectedDb, selectedTable)}
         />
       )}
 
-      {insertModalOpen && currentDbObj && selectedTable && (
+      {insertModalOpen && selectedDb && selectedTable && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <form
             onSubmit={(e) => void handleInsertRow(e)}
@@ -1200,7 +1468,7 @@ export const DatabasePane: React.FC<DatabasePaneProps> = ({ tab }) => {
           >
             <div className="px-4 py-3 border-b border-surface-800 flex items-center justify-between">
               <span className="text-sm font-semibold text-slate-100">
-                新增记录：{currentDbObj.name}.{selectedTable}
+                新增记录：{selectedDb}.{selectedTable}
               </span>
               <button
                 type="button"
